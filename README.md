@@ -15,7 +15,7 @@
 2. **DFlash2 草稿器移植**：46.9K decode +22.5%（151.4 → 185.5）。[→ 2](#2-dflash2)
 3. **prefill 块输入 taps 修正**（`patches/0001`）：`--draft-tap block-input` 时 prompt 侧 taps 语义与 pack 对齐。[→ 3](#3-prefill-块输入-taps)
 
-无效方向也全部记录在[第 5 节](#5-实测无效的方向别浪费时间)，包括 4070 仓库 512K 补丁、`--lookup-chain`、分层连读、Q8 草稿、降温采样。
+无效方向也全部记录在[第 6 节](#6-实测无效的方向别浪费时间)，包括 4070 仓库 512K 补丁、`--lookup-chain`、分层连读、Q8 草稿、降温采样。
 
 ## 环境
 
@@ -97,11 +97,33 @@ Qwen4 形状 N=2048、16/2 头、block 8，用 `tools/dflash2_pack.py` 打 q4_0 
 `set_taps/reserve_taps` 的 `block_input` 参数和 layer-major 的 taps 拷贝补齐（3 个文件）。
 
 来源：`Sisyphbaous-DT-Project/qwen4-35b-a3b-strata-4070laptop` 的 `qwen4-512k-optimization.patch`（MIT），
-本仓库只取了这一段；该补丁其余部分在本机无效或不适用，见第 5 节。
+本仓库只取了这一段；该补丁其余部分在本机无效或不适用，见第 6 节。
 
 合入后实测：47K prefill 4,064.9 tok/s、511K 3,171.6 tok/s，无回退。
 
-## 4. 复现
+## 4. Q4_OPT（0.1.75 的 q4_lite 解码内核）回移：HIP 上无收益，编译关闭
+
+0.1.75 把 Qwen4 专用的解码提速（`STRATA_Q4_OPT`，来自 alesha-pro/Strata qwen4-opt）放进了一个总开关：
+q4_lite 形状的 bf16 GEMV 宽度特化（2048 输入、2560 之外的 4/8 次展开）、256 专家 / top-8 路由的
+`route_topk_logits`（只对选中的 8 个 logit 做 exp，代替 256 个），以及若干窗口融合。上游只在 CUDA 构建里打开它
+（cmake 里显式排除 HIP，注释是“measured on no AMD card”）。
+
+本仓库把它整段回移到 0.1.73 树，在 HIP 上做了同二进制 A/B（`STRATA_Q4_OPT=0` 只能关路由部分，GEMV 宽度是编译期的，
+所以另编了一版彻底关掉的）：[补丁](patches/0003-q4opt-hip-port.patch)。
+
+测法：47K prompt、温度 0、每臂生成 3×256 token，用 `STRATA_SPEC_TRACE` 记每个 verify 窗口的毫秒数（T=4），取全部窗口均值。
+
+| 版本 | 窗口数 | 窗口均值 | 相对 |
+|---|---:|---:|---:|
+| Q4_OPT 完全编译掉 | 285 | 14.151 ms | — |
+| Q4_OPT 在，路由走旧路径 | 284 | 14.070 ms | −0.6%（噪声内） |
+| Q4_OPT 全开 | 321 | 14.540 ms | **+3.3%（更慢）** |
+
+结论：GEMV 宽度特化在 RDNA3 上约等于零；`route_topk_logits` 比旧的通用路由**慢 0.47 ms/窗口**。
+prefill 不受影响（4,084–4,103 tok/s）。补丁保留代码但 `add_compile_definitions(STRATA_Q4_OPT=1)` 默认注释掉；
+想在其他卡上试，取消注释即可。
+
+## 5. 复现
 
 1. 取 Strata `18d4670` + PR #7774（q4_lite / qwen4exp）源码树，应用 `patches/0001`、`patches/0002`。
 2. Windows HIP 构建：`run-build.bat`（STRATA_HIP_ARCHS=gfx1100，STRATA_GEOMETRY=q4_lite）。
@@ -112,7 +134,7 @@ Qwen4 形状 N=2048、16/2 头、block 8，用 `tools/dflash2_pack.py` 打 q4_0 
 
 注意：`--expert-profile` 在升级引擎后要确认指向 learned 表；`expert_profile_save` 在测试时指向临时文件，避免污染学习表。
 
-## 5. 实测无效的方向（别浪费时间）
+## 6. 实测无效的方向（别浪费时间）
 
 | 方向 | 结果 | 原因 |
 |---|---|---|
@@ -121,6 +143,7 @@ Qwen4 形状 N=2048、16/2 头、block 8，用 `tools/dflash2_pack.py` 打 q4_0 
 | 4070 补丁：融合 IQ 下投影 | 未合入 | `moe_fused_iq.cu` 该段是 CUDA-only（`#if !defined(__HIPCC__)`），HIP 分支加成员直接编译失败 |
 | `--lookup-chain 3` | copy 任务 1,024 token 只触发 3 个窗口、接受 1/3 条；decode 无收益 | DFlash2 下链式草稿几乎不命中；还把 spec 窗口 6→8 抬高成本 |
 | `--lookup-max-t 8` | copy 224.3 vs 228.4 tok/s | 无收益 |
+| 0.1.75 Q4_OPT（0.1.75 q4_lite 解码内核） | 窗口均值 14.540 vs 14.151 ms（全开 vs 编译掉） | 256×8 融合路由在本机慢 0.47 ms/窗口；GEMV 宽度特化约等于零，见第 4 节 |
 | 降温采样（temp 0.7 / 0.0） | 47K decode 145.0 / 159.7，copy 207.5 / 224.0（temp 1.0 为 145–228 区间） | 接受率没起来（41.7% vs 50.7%），单次样本噪声 ±25%，不算提速 |
 | MTP 草稿 Q8_0（1.9 GB） | 147.0 vs 155.7 tok/s，接受 49.5% vs 53.8% | 无收益，多占 1.4 GB 显存 |
 | DFlash2 草稿 Q8_0（539 MB） | 159.6 vs 173.4 tok/s | 无收益，多占 0.3 GB |
@@ -129,7 +152,7 @@ Qwen4 形状 N=2048、16/2 头、block 8，用 `tools/dflash2_pack.py` 打 q4_0 
 
 结论：47K decode 的真实区间约 145–185 tok/s，想再上一个量级要靠更强的草稿器或 verify 路径改造，不是开关能解决的。
 
-## 6. 许可与来源
+## 7. 许可与来源
 
 - 本仓库文档、脚本、补丁：MIT。
 - Strata 引擎：MIT，Copyright (c) 2026 Niko1221 and the Strata contributors。
