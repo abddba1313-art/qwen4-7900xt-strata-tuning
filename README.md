@@ -1,0 +1,140 @@
+# Qwen4-35B-A3B 在 RX 7900 XT（gfx1100）上的 Strata 提速配方
+
+本机实测（Windows 11 + ROCm 10.2 wheel + Strata 0.1.73 q4_lite / PR #7774 树）：
+
+| 项目 | 结果 |
+|---|---:|
+| 47K 冷读 prefill | **4,065 tok/s** |
+| 511K 冷读 prefill（510,971 token） | **3,172 tok/s**（161.5 s） |
+| 47K decode（DFlash2 spec4 conf0，temp 1.0） | 145–185 tok/s |
+| 代码复制任务 decode | 207–228 tok/s |
+
+三个真正有效的改动，按收益排序：
+
+1. **hipBLASLt 调优表补 Qwen4 形状**：47K prefill +30.6%，decode +5.7%。[→ 1](#1-hipblaslt-表)
+2. **DFlash2 草稿器移植**：46.9K decode +22.5%（151.4 → 185.5）。[→ 2](#2-dflash2)
+3. **prefill 块输入 taps 修正**（`patches/0001`）：`--draft-tap block-input` 时 prompt 侧 taps 语义与 pack 对齐。[→ 3](#3-prefill-块输入-taps)
+
+无效方向也全部记录在[第 5 节](#5-实测无效的方向别浪费时间)，包括 4070 仓库 512K 补丁、`--lookup-chain`、分层连读、Q8 草稿、降温采样。
+
+## 环境
+
+| 项 | 值 |
+|---|---|
+| GPU | RX 7900 XT 20 GB（gfx1100，WDDM） |
+| CPU / RAM | Ryzen 9 7945HX / 64 GB DDR5-5600 |
+| 系统 | Windows 11 Pro 26300 |
+| 引擎 | Strata 0.1.73 `q4_lite`（qwen4exp，PR #7774 树，commit 18d4670 基线） |
+| ROCm | TheRock 10.2.0a20260930 Python wheel，clang 24，Ninja |
+| 模型 | Qwen4-35B-A3B GSQ-RCO IQ3_XXS，hidden 2048，40 层 trunk + 256 专家/层（10,240 个，11.28 GiB 全驻显存） |
+| 草稿 | DFlash2 q4_0-selq4（222 MB），`--spec 4 --draft-conf 0.0` |
+
+## 1. hipBLASLt 表
+
+**问题有两层，缺一层都不生效：**
+
+1. 引擎包的 `rocm/bin/hipblaslt/library/` 只有 `gfx1100/` 子目录，缺根目录的 kernel 文件，hipBLASLt 加载 kernel 报
+   `Kernels.so-000-gfx1100[-xnack±].hsaco file not found`，然后**静默回落** rocBLAS。
+2. 原表 `gfx1100-hipblaslt-100500.txt` 32 行全是 hidden 2560（Inkling-2-Mini）的形状；Qwen4 是 hidden 2048/8192，
+   一行都没有。
+
+**修法**（只增文件，不改引擎包）：
+
+```bash
+# 1) kernel 文件补到 library 根，并给 xnack 变体建别名
+cp library/gfx1100/* library/
+ln -s Kernels.so-000-gfx1100.hsaco Kernels.so-000-gfx1100-xnack+.hsaco   # Windows 用 copy
+ln -s Kernels.so-000-gfx1100.hsaco Kernels.so-000-gfx1100-xnack-.hsaco
+# 2) 换表
+set STRATA_HIPBLASLT_TUNING=<repo>\hipblaslt\gfx1100-hipblaslt-100500.txt
+```
+
+表在本仓库 `hipblaslt/gfx1100-hipblaslt-100500.txt`，64 行（32 旧 + 32 个 Qwen4 形状：bf16 10 形状 × t=8192/16000/32000，f16 2 形状 × t=64）。
+
+**实测**（同一 47K 合成 prompt、同配置、冷启动）：
+
+| 口径 | 改前 | 改后 | 变化 |
+|---|---:|---:|---:|
+| serve 47,141 tok prefill | 2,962.2 tok/s | 3,868.9 tok/s | **+30.6%** |
+| R2 64 token decode | 150.6 tok/s | 159.2 tok/s | +5.7% |
+| 直跑 46,999 tok prefill | 2,985.6 tok/s | 3,950.8 tok/s | +32.3% |
+
+自建表的方法：`tune_hipblaslt` 目标（`patches/0002` 修了 Windows 链接和 regex 依赖），
+用 `STRATA_HIPBLASLT_VERBOSE=1` 跑真实 prompt 抓到 fallback 形状列表，再逐形状扫 t 桶。
+本机单形状 Lt vs rocBLAS 是 1.55×–19.5×（N=2048 K=2048 T=8192 样板 6.5 ms → 2.16 ms）。
+
+## 2. DFlash2
+
+Qwen4 的 DFlash2 草稿器来自 `alesha-pro/Strata`（MIT）的参数化实现，照搬 4 个文件 + 2 个头文件：
+`dflash2.cpp`、`dflash2.hpp`、`kernels/dflash2.hpp`、`kernels/cuda/dflash2.cu`、`dflash2_mask.hpp`、`dflash2_attention_mode.hpp`。
+Qwen4 形状 N=2048、16/2 头、block 8，用 `tools/dflash2_pack.py` 打 q4_0 矩阵 + bf16 selector 的包（222 MB）。
+
+配置：
+
+```
+--draft dflash2
+--draft-model <pack>
+--draft-fallback none
+--draft-conf 0.0
+--draft-tap block-input
+--mtp-draft-vocab <draft_vocab.bin>
+--spec 4
+```
+
+实测（同一 46,874 tok prompt、同种子）：
+
+| 草稿 | decode 64 gen | 接受 |
+|---|---:|---:|
+| MTP 基线 | 151.4 tok/s | 32/62 (51.6%) |
+| **DFlash2 spec4 conf0** | **185.5 tok/s** | 40/69 (58.0%) |
+
+短 prompt 256 gen：171.1 tok/s。
+
+## 3. prefill 块输入 taps
+
+`--draft-tap block-input` 让草稿器读“下一层的块输入”（RadixArk/SGLang 的 tap），verify 路径已经支持，
+但 prefill 侧只捕获“层输出”，导致 prompt 上下文里的 taps 与 pack 语义不一致。`patches/0001` 把
+`set_taps/reserve_taps` 的 `block_input` 参数和 layer-major 的 taps 拷贝补齐（3 个文件）。
+
+来源：`Sisyphbaous-DT-Project/qwen4-35b-a3b-strata-4070laptop` 的 `qwen4-512k-optimization.patch`（MIT），
+本仓库只取了这一段；该补丁其余部分在本机无效或不适用，见第 5 节。
+
+合入后实测：47K prefill 4,064.9 tok/s、511K 3,171.6 tok/s，无回退。
+
+## 4. 复现
+
+1. 取 Strata `18d4670` + PR #7774（q4_lite / qwen4exp）源码树，应用 `patches/0001`、`patches/0002`。
+2. Windows HIP 构建：`run-build.bat`（STRATA_HIP_ARCHS=gfx1100，STRATA_GEOMETRY=q4_lite）。
+   坑：ninja 链接阶段要 `mt.exe` 在 PATH（`Windows Kits\10\bin\10.0.26100.0\x64`）；tuner 目标需要 `patches/0002` 的链接库和去 regex 改动。
+3. 配置模板见 `config/strata-qwen4-gsq-iq3xxs-512k-uncensored.json`，把 `G:\models\...`、`D:\Strata\...` 换成自己的路径。
+4. 测速脚本见 `bench/`（`ab_0228.py` 引擎 A/B，`ab_512kport.py` 补丁/lookup 臂，`temp_ab.py` 温度臂）。
+   速度取引擎日志 `strata serve: prompt N tokens = ... read in ... tok/s, M generated ... tok/s`。
+
+注意：`--expert-profile` 在升级引擎后要确认指向 learned 表；`expert_profile_save` 在测试时指向临时文件，避免污染学习表。
+
+## 5. 实测无效的方向（别浪费时间）
+
+| 方向 | 结果 | 原因 |
+|---|---|---|
+| 4070 512K 补丁：分层连读 / 跨块续驻 | `STRATA_LM_HIP=1` 可跑，但 511K 冷读 **1,041.6 vs 3,171.6 tok/s（慢 3 倍）** | 专家流式 136.8 GB，瓶颈是专家换入不是 KV |
+| 4070 512K 补丁：热专家驻留 | 本机 10,240 专家、11.28 GiB 全在显存 | 该杠杆针对 8 GB 卡溢出，本机前提不存在 |
+| 4070 补丁：融合 IQ 下投影 | 未合入 | `moe_fused_iq.cu` 该段是 CUDA-only（`#if !defined(__HIPCC__)`），HIP 分支加成员直接编译失败 |
+| `--lookup-chain 3` | copy 任务 1,024 token 只触发 3 个窗口、接受 1/3 条；decode 无收益 | DFlash2 下链式草稿几乎不命中；还把 spec 窗口 6→8 抬高成本 |
+| `--lookup-max-t 8` | copy 224.3 vs 228.4 tok/s | 无收益 |
+| 降温采样（temp 0.7 / 0.0） | 47K decode 145.0 / 159.7，copy 207.5 / 224.0（temp 1.0 为 145–228 区间） | 接受率没起来（41.7% vs 50.7%），单次样本噪声 ±25%，不算提速 |
+| MTP 草稿 Q8_0（1.9 GB） | 147.0 vs 155.7 tok/s，接受 49.5% vs 53.8% | 无收益，多占 1.4 GB 显存 |
+| DFlash2 草稿 Q8_0（539 MB） | 159.6 vs 173.4 tok/s | 无收益，多占 0.3 GB |
+| spec/conf 扫描（3/4/5/6 窗口 × conf 0–0.2） | 145–193 tok/s，同配置三次 192.9/141.9/149.7 | 单次 64-token 样本噪声 ±25%，调参层面到顶 |
+| 升级上游 v0.2.28（0.1.75） | 47K prefill 1,581.9 vs 2,962.2，decode 138.1 vs 150.6 | 全面更慢，且 dflash2 写死形状拒 Qwen4 pack |
+
+结论：47K decode 的真实区间约 145–185 tok/s，想再上一个量级要靠更强的草稿器或 verify 路径改造，不是开关能解决的。
+
+## 6. 许可与来源
+
+- 本仓库文档、脚本、补丁：MIT。
+- Strata 引擎：MIT，Copyright (c) 2026 Niko1221 and the Strata contributors。
+- DFlash2 参数化实现：`alesha-pro/Strata`（MIT）。
+- prefill 块输入 taps 与 512K 补丁：`Sisyphbaous-DT-Project/qwen4-35b-a3b-strata-4070laptop`（MIT）。
+- Qwen4 权重与 DFlash2 checkpoint 各有自己的许可（Apache-2.0 / 见模型卡），本仓库不包含权重。
+
+实测日期 2026-12-07，单机、单次冷启动；decode 读数受采样内容影响，比较时看配对样本。
