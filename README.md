@@ -15,7 +15,7 @@
 2. **DFlash2 草稿器移植**：46.9K decode +22.5%（151.4 → 185.5）。[→ 2](#2-dflash2)
 3. **prefill 块输入 taps 修正**（`patches/0001`）：`--draft-tap block-input` 时 prompt 侧 taps 语义与 pack 对齐。[→ 3](#3-prefill-块输入-taps)
 
-无效方向也全部记录在[第 7 节](#7-实测无效的方向别浪费时间)，包括 4070 仓库 512K 补丁、`--lookup-chain`、分层连读、Q8 草稿、降温采样。
+无效方向也全部记录在[第 8 节](#8-实测无效的方向别浪费时间)，包括 4070 仓库 512K 补丁、`--lookup-chain`、分层连读、Q8 草稿、降温采样。
 
 ## 环境
 
@@ -97,7 +97,7 @@ Qwen4 形状 N=2048、16/2 头、block 8，用 `tools/dflash2_pack.py` 打 q4_0 
 `set_taps/reserve_taps` 的 `block_input` 参数和 layer-major 的 taps 拷贝补齐（3 个文件）。
 
 来源：`Sisyphbaous-DT-Project/qwen4-35b-a3b-strata-4070laptop` 的 `qwen4-512k-optimization.patch`（MIT），
-本仓库只取了这一段；该补丁其余部分在本机无效或不适用，见第 7 节。
+本仓库只取了这一段；该补丁其余部分在本机无效或不适用，见第 8 节。
 
 合入后实测：47K prefill 4,064.9 tok/s、511K 3,171.6 tok/s，无回退。
 
@@ -144,7 +144,33 @@ prefill 不受影响（4,084–4,103 tok/s）。补丁保留代码但 `add_compi
 草稿器本身没有免费午餐：DFlash2 每轮一次前向已经产出 7 个草稿（`kDrafts=7`），窗口只用 4 个是因为第 5 个起
 接受率掉得比验证成本快（多验一行约 1.6 ms，只多接 0.07 token）；裁草稿词表会掉接受率，不划算。
 
-## 6. 复现
+## 6. 换草稿权重：Cyber-Frost 重训版，temp 1.0 下 +4~7%
+
+ HF 上按 `qwen4 dflash2` 能搜到 47 个仓库，逐个查 blob 后**不同的草稿权重只有三份**：
+
+| 权重 | 说明 |
+|---|---|
+| `RadixArk/Qwen4-35B-A3B-Dflash2` | 原版（sha256 `50dd263e…`），另有 3 个仓库是它的复制 |
+| `Blackfrost-AI/Cyber-Frost-35B-DFlash2` | **重训版**（sha256 `8d34d6f5…8a9b`），同架构：5 层 / 2048 / 16 头 / 2 KV / block 8 / taps 19,23,27,31,35；在 Cyber-Frost-35B（Qwen4-35B-A3B 的微调）的 55.06M token 轨迹上训练 |
+| `shinmegamiboson/…-drafter` | 51 MB NVFP4 的 EAGLE 结构，本引擎不支持 |
+
+（`petterice/…-strata-dflash2-kit` 里的 pack 和本机现用 pack sha256 完全相同，不是新版。）
+
+打包：`python tools/dflash2_pack.py model.safetensors config.json out.pack --q4_0 --q4_0-selector` → 222.7 MB、81 张量。
+
+实测（47K，同配置，每档 3×256 token，trace 窗口口径）：
+
+| 场景 | stock 草稿 | Cyber-Frost 草稿 | 变化 |
+|---|---:|---:|---:|
+| 散文 temp 1.0 | 165.4 / 169.1 tok/s（接受 1.38 / 1.41） | 172.5 / 181.3（1.43 / 1.57） | +4.3% / +7.2% |
+| 代码 temp 1.0 | 191.0（1.67） | 203.1（1.87） | +6.3% |
+| 散文 temp 0 | 180.3 / 181.5 | 183.3 | 噪声内 |
+| CF + spec 6 | — | 散文 157.4，代码 209.0 | 主配置保持 spec 4 |
+
+结论：草稿器唯一实测有效的改动是换这份权重，约 +5%（代码类 +6%）。本仓库两份配置已指向它（`*.bak-pre-cf` 可回滚）；
+权重本身 222 MB 不入库，按上面的来源和 SHA 自行转换。
+
+## 7. 复现
 
 1. 取 Strata `18d4670` + PR #7774（q4_lite / qwen4exp）源码树，应用 `patches/0001`、`patches/0002`。
 2. Windows HIP 构建：`run-build.bat`（STRATA_HIP_ARCHS=gfx1100，STRATA_GEOMETRY=q4_lite）。
@@ -155,7 +181,7 @@ prefill 不受影响（4,084–4,103 tok/s）。补丁保留代码但 `add_compi
 
 注意：`--expert-profile` 在升级引擎后要确认指向 learned 表；`expert_profile_save` 在测试时指向临时文件，避免污染学习表。
 
-## 7. 实测无效的方向（别浪费时间）
+## 8. 实测无效的方向（别浪费时间）
 
 | 方向 | 结果 | 原因 |
 |---|---|---|
@@ -173,7 +199,7 @@ prefill 不受影响（4,084–4,103 tok/s）。补丁保留代码但 `add_compi
 
 结论：47K decode 的真实区间约 145–185 tok/s，想再上一个量级要靠更强的草稿器或 verify 路径改造，不是开关能解决的。
 
-## 8. 许可与来源
+## 9. 许可与来源
 
 - 本仓库文档、脚本、补丁：MIT。
 - Strata 引擎：MIT，Copyright (c) 2026 Niko1221 and the Strata contributors。

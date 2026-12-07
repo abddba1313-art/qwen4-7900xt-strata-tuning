@@ -47,7 +47,7 @@
   "--draft",
   "dflash2",
   "--draft-model",
-  "D:\\StrataModels\\dflash2\\qwen4-35b-a3b-dflash2.q4_0-selq4.pack",
+  "D:\\StrataModels\\dflash2\\cf-drafter\\qwen4-cf-dflash2.q4_0-selq4.pack",
   "--draft-fallback",
   "none",
   "--draft-conf",
