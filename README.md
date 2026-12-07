@@ -15,7 +15,7 @@
 2. **DFlash2 草稿器移植**：46.9K decode +22.5%（151.4 → 185.5）。[→ 2](#2-dflash2)
 3. **prefill 块输入 taps 修正**（`patches/0001`）：`--draft-tap block-input` 时 prompt 侧 taps 语义与 pack 对齐。[→ 3](#3-prefill-块输入-taps)
 
-无效方向也全部记录在[第 8 节](#8-实测无效的方向别浪费时间)，包括 4070 仓库 512K 补丁、`--lookup-chain`、分层连读、Q8 草稿、降温采样。
+无效方向也全部记录在[第 9 节](#9-实测无效的方向别浪费时间)，包括 4070 仓库 512K 补丁、`--lookup-chain`、分层连读、Q8 草稿、降温采样。
 
 ## 环境
 
@@ -97,7 +97,7 @@ Qwen4 形状 N=2048、16/2 头、block 8，用 `tools/dflash2_pack.py` 打 q4_0 
 `set_taps/reserve_taps` 的 `block_input` 参数和 layer-major 的 taps 拷贝补齐（3 个文件）。
 
 来源：`Sisyphbaous-DT-Project/qwen4-35b-a3b-strata-4070laptop` 的 `qwen4-512k-optimization.patch`（MIT），
-本仓库只取了这一段；该补丁其余部分在本机无效或不适用，见第 8 节。
+本仓库只取了这一段；该补丁其余部分在本机无效或不适用，见第 9 节。
 
 合入后实测：47K prefill 4,064.9 tok/s、511K 3,171.6 tok/s，无回退。
 
@@ -182,7 +182,23 @@ prefill 不受影响（4,084–4,103 tok/s）。补丁保留代码但 `add_compi
 
 注意：`--expert-profile` 在升级引擎后要确认指向 learned 表；`expert_profile_save` 在测试时指向临时文件，避免污染学习表。
 
-## 8. 实测无效的方向（别浪费时间）
+## 8. 解码窗口的时间去向（验证器剖面）
+
+`STRATA_VERIFY_PROFILE=1 STRATA_DECODE_TIMING=1`，47K prompt，spec 4，每窗口约 14.9 ms：
+**verify 12.7 + draft 2.1 + commit 0.07**。verify 内部（ms/窗口）：
+
+| 部分 | GDN 层 | QSA 层 | 合计 |
+|---|---:|---:|---:|
+| 专家计算 | 1.68 | 0.58 | 2.26 |
+| 超连接（norm+down+up） | 1.82 | 0.56 | 2.38 |
+| 主干 GEMM/递归/attention | 2.8 | 2.4 | 5.2 |
+| 输出头 | — | — | 0.87 |
+| 路由 | 0.43 | 0.15 | 0.58 |
+
+已核过、没有余量的开关：gfx11 的超连接 Q8 权重默认已开（0.33 GiB）；`STRATA_ATTN_DAILY` 是 CUDA-only；
+hipBLASLt 的解码形状全命中（13,710 次 launch、0 fallback）。验证器剩下的只有内核级融合（估计 +3–4%），未做。
+
+## 9. 实测无效的方向（别浪费时间）
 
 | 方向 | 结果 | 原因 |
 |---|---|---|
@@ -200,7 +216,7 @@ prefill 不受影响（4,084–4,103 tok/s）。补丁保留代码但 `add_compi
 
 结论：47K decode 的真实区间约 145–185 tok/s，想再上一个量级要靠更强的草稿器或 verify 路径改造，不是开关能解决的。
 
-## 9. 许可与来源
+## 10. 许可与来源
 
 - 本仓库文档、脚本、补丁：MIT。
 - Strata 引擎：MIT，Copyright (c) 2026 Niko1221 and the Strata contributors。
