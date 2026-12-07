@@ -15,7 +15,7 @@
 2. **DFlash2 草稿器移植**：46.9K decode +22.5%（151.4 → 185.5）。[→ 2](#2-dflash2)
 3. **prefill 块输入 taps 修正**（`patches/0001`）：`--draft-tap block-input` 时 prompt 侧 taps 语义与 pack 对齐。[→ 3](#3-prefill-块输入-taps)
 
-无效方向也全部记录在[第 6 节](#6-实测无效的方向别浪费时间)，包括 4070 仓库 512K 补丁、`--lookup-chain`、分层连读、Q8 草稿、降温采样。
+无效方向也全部记录在[第 7 节](#7-实测无效的方向别浪费时间)，包括 4070 仓库 512K 补丁、`--lookup-chain`、分层连读、Q8 草稿、降温采样。
 
 ## 环境
 
@@ -97,7 +97,7 @@ Qwen4 形状 N=2048、16/2 头、block 8，用 `tools/dflash2_pack.py` 打 q4_0 
 `set_taps/reserve_taps` 的 `block_input` 参数和 layer-major 的 taps 拷贝补齐（3 个文件）。
 
 来源：`Sisyphbaous-DT-Project/qwen4-35b-a3b-strata-4070laptop` 的 `qwen4-512k-optimization.patch`（MIT），
-本仓库只取了这一段；该补丁其余部分在本机无效或不适用，见第 6 节。
+本仓库只取了这一段；该补丁其余部分在本机无效或不适用，见第 7 节。
 
 合入后实测：47K prefill 4,064.9 tok/s、511K 3,171.6 tok/s，无回退。
 
@@ -123,7 +123,28 @@ q4_lite 形状的 bf16 GEMV 宽度特化（2048 输入、2560 之外的 4/8 次�
 prefill 不受影响（4,084–4,103 tok/s）。补丁保留代码但 `add_compile_definitions(STRATA_Q4_OPT=1)` 默认注释掉；
 想在其他卡上试，取消注释即可。
 
-## 5. 复现
+## 5. 草稿器（DFlash2）调优：只有 temp 0 下 spec 6 有 +6.5%
+
+`STRATA_DF2_PROFILE=1` 的剖面（47K prompt，41 轮）：草稿每轮 **2.952 ms**，占 14 ms 窗口的 21%；验证 + 采样约 11 ms。
+草稿的大头是草稿头 `native_mmvq` 0.591 ms（248,320 词表）、`gemm:kp/gp` 0.714 ms、`df2_attention` 0.306 ms。
+
+窗口扫描（同二进制，trace 里的窗口毫秒，47K，每臂 3×256 token，tok/s = 总提交 / 总窗口 ms）：
+
+| 配置 | temp 0 | temp 0.3 | temp 1.0 |
+|---|---:|---:|---:|
+| spec 4 conf 0（现役） | 180.3 / 181.5 | 179.0 | 169.1 |
+| spec 6 conf 0 | **194.5 / 191.4** | 157.9 | 150.5 |
+| spec 6 conf 0.5 | 171.4 | — | 171.8 |
+| spec 8 conf 0.55 | 179.3 | — | 158.8 |
+| spec 7 conf 0 | 158.6 | — | — |
+
+结论：temp > 0 时 spec 4 已经最优，加宽或加置信门都在 ±2% 内；**只有严格 greedy（temp 0）时 spec 6 稳定 +6.5%**。
+为此本仓库附了确定性档 `config/strata-qwen4-gsq-iq3xxs-512k-code.json`（spec 6、temp 0），给代码/抽取类任务用。
+
+草稿器本身没有免费午餐：DFlash2 每轮一次前向已经产出 7 个草稿（`kDrafts=7`），窗口只用 4 个是因为第 5 个起
+接受率掉得比验证成本快（多验一行约 1.6 ms，只多接 0.07 token）；裁草稿词表会掉接受率，不划算。
+
+## 6. 复现
 
 1. 取 Strata `18d4670` + PR #7774（q4_lite / qwen4exp）源码树，应用 `patches/0001`、`patches/0002`。
 2. Windows HIP 构建：`run-build.bat`（STRATA_HIP_ARCHS=gfx1100，STRATA_GEOMETRY=q4_lite）。
@@ -134,7 +155,7 @@ prefill 不受影响（4,084–4,103 tok/s）。补丁保留代码但 `add_compi
 
 注意：`--expert-profile` 在升级引擎后要确认指向 learned 表；`expert_profile_save` 在测试时指向临时文件，避免污染学习表。
 
-## 6. 实测无效的方向（别浪费时间）
+## 7. 实测无效的方向（别浪费时间）
 
 | 方向 | 结果 | 原因 |
 |---|---|---|
@@ -152,7 +173,7 @@ prefill 不受影响（4,084–4,103 tok/s）。补丁保留代码但 `add_compi
 
 结论：47K decode 的真实区间约 145–185 tok/s，想再上一个量级要靠更强的草稿器或 verify 路径改造，不是开关能解决的。
 
-## 7. 许可与来源
+## 8. 许可与来源
 
 - 本仓库文档、脚本、补丁：MIT。
 - Strata 引擎：MIT，Copyright (c) 2026 Niko1221 and the Strata contributors。
