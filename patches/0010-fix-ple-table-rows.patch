@@ -1,0 +1,37 @@
+diff --git a/engine/include/strata/core/geometries/q4_lite.hpp b/engine/include/strata/core/geometries/q4_lite.hpp
+index 03506df..08d1ece 100644
+--- a/engine/include/strata/core/geometries/q4_lite.hpp
++++ b/engine/include/strata/core/geometries/q4_lite.hpp
+@@ -22,6 +22,7 @@ inline constexpr ModelGeometry kCompiledGeometry = [] {
+     // Qwen4-35B-A3B ships its single MTP layer inside the model file as blk.40 (nextn_predict_layers=1).
+     // The trunk is 40 layers; the MTP block is loaded separately.
+     g.n_mtp_layers = 1;
++    g.ple_table_rows = 160003584;   // per_layer_token_embd [128, 160003584] (Flash-Next's table is twice as tall)
+     return g;
+ }();
+ 
+diff --git a/engine/include/strata/core/geometry.hpp b/engine/include/strata/core/geometry.hpp
+index 7d24bf8..d68d49b 100644
+--- a/engine/include/strata/core/geometry.hpp
++++ b/engine/include/strata/core/geometry.hpp
+@@ -58,6 +58,7 @@ struct ModelGeometry {
+     int64_t n_ff_shexp = 640;       ///< the shared expert's FFN width (qwen4exp: equal to n_ff, read_geometry checks)
+     ModelFamily family = ModelFamily::Qwen4Exp;
+     int64_t n_mtp_layers = 0;       ///< MTP blocks inside the model file, after the trunk (qwen35moe: blk.40)
++    int64_t ple_table_rows = 320001536;  ///< rows of per_layer_token_embd (Flash-Next 320001536, Qwen4 160003584)
+ 
+     constexpr bool has_indexer() const { return idx_q_heads > 0; }              ///< false: dense attention only
+     constexpr bool has_hyper_connections() const { return hc > 0; }             ///< false: plain pre-norm residual
+diff --git a/engine/include/strata/kernels/ngram.hpp b/engine/include/strata/kernels/ngram.hpp
+index c72a2c5..d47ad44 100644
+--- a/engine/include/strata/kernels/ngram.hpp
++++ b/engine/include/strata/kernels/ngram.hpp
+@@ -48,7 +48,7 @@ inline constexpr float NG_RMS_EPS = 1e-6f;
+ 
+ // The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
+ // 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
+-inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
++inline constexpr uint64_t PLE_TABLE_ROWS = (uint64_t) strata::core::kCompiledGeometry.ple_table_rows;   // per geometry
+ inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90: an IQ4_NL row
+ inline constexpr int PLE_ROW_BYTES_FP8 = PLE_HEAD_DIM;                   // 160: an F8_E4M3 row, one byte a value
+ inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;     // 120: a Q5_1 row (a Q5_K_M finetune)

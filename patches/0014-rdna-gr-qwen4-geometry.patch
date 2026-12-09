@@ -1,0 +1,247 @@
+diff --git a/engine/src/kernels/cuda/rdna_gr.cu b/engine/src/kernels/cuda/rdna_gr.cu
+index e568ac388..6aaba6964 100644
+--- a/engine/src/kernels/cuda/rdna_gr.cu
++++ b/engine/src/kernels/cuda/rdna_gr.cu
+@@ -5,6 +5,7 @@
+ // split-K down + partial-folding up (opt-in via STRATA_GR_RDNA=1 or STRATA_HIP_FAST_DEC=1 on gfx11).
+ // Ported from MIT Strata-rdna3 with CU-count-safe persistent fusion gating and WDDM-safe wall_clock64() spin guards
+ // (rdna3_wddm_guard.hpp), operating directly on 0.2.18 FusedGrArgs (BF16 and s_down/s_up per-32 FP32-scale int8).
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/fused_gr.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/kernels/q8_1_finite.hpp"
+@@ -26,7 +27,11 @@ void rdna_gr_init();
+ #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+ namespace {
+ 
+-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, PR = LR + HC;
++// qwen4 fork: sizes from the compiled geometry (were Flash Next's 2560 / 320 literals: NaN on q4_lite)
++constexpr int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc, D = N * HC,
++              LR = strata::core::kCompiledGeometry.hc_lr, PR = LR + HC;
++constexpr int UQ = LR / 32;   // uint4 (8 BF16) loads per lane in the up kernel
++static_assert(HC == 4 && LR % 32 == 0 && (N / 2) % 256 == 0 && N % 16 == 0, "rdna_gr shape");
+ constexpr int H = N / 2;
+ constexpr int TH = 256, WV = TH / 32;
+ constexpr int HQ = H / 8 / 32;
+@@ -35,6 +40,7 @@ constexpr int UB = N / UC;
+ 
+ unsigned* g_gr_bar[64] = {};
+ int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
++int g_gr_grid[64] = {};       // qwen4 fork: the persistent fused read's grid (co-resident blocks)
+ 
+ struct RdnaGr {
+     FusedGrArgs a[kFusedGrMaxT];
+@@ -375,22 +381,22 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
+     const int t = threadIdx.x;
+     const int rr = t >> 2, q = t & 3;
+     const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
+-    uint4 w[10];
+-    uint2 w8[10];
+-    float d8[10];
++    uint4 w[UQ];
++    uint2 w8[UQ];
++    float d8[UQ];
+     if constexpr (Q8) {
+         const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
+         const float* su = m.a[0].s_up;
+         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
+ #pragma unroll
+-        for (int u = 0; u < 10; ++u) {
++        for (int u = 0; u < UQ; ++u) {
+             w8[u] = ntload2(w2 + q + 4 * u);
+             d8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)];
+         }
+     } else {
+         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+ #pragma unroll
+-        for (int u = 0; u < 10; ++u) w[u] = ntload(w4 + q + 4 * u);
++        for (int u = 0; u < UQ; ++u) w[u] = ntload(w4 + q + 4 * u);
+     }
+     float rv[T], wn = m.a[0].w_norm[i];
+ #pragma unroll
+@@ -430,7 +436,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
+     for (int k = 0; k < T; ++k) {
+         float a = 0.0f;
+ #pragma unroll
+-        for (int u = 0; u < 10; ++u) {
++        for (int u = 0; u < UQ; ++u) {
+             const int j = (q + 4 * u) * 8;
+             if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
+             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
+@@ -463,6 +469,122 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
+     if (m.a[0].q8_mixed != nullptr) q8_tail<T>(m, bx * UC);
+ }
+ 
++// qwen4 fork (2026-12-04): the up read with P column groups per block. The mid step (partials -> rs, lo, int8 lo) runs
++// once per block instead of once per 16 columns, and every group's weights are loaded before it, so a block has P times
++// the bytes in flight. Same arithmetic per column as up_body<T, true, true> (int8 weights + int8 lo): bit-identical.
++template <int T, int P>
++__device__ __forceinline__ void up_a8_multi_body(const RdnaGr& m, const int bx) {
++    __shared__ __align__(16) uint32_t loq[T][LR / 4];
++    __shared__ float lod[T][LR / 32];
++    __shared__ __align__(16) float lo[T][LR];
++    __shared__ float rs[T][HC];
++    __shared__ float g[T][HC][UC];
++    const int t = threadIdx.x;
++    const int rr = t >> 2, q = t & 3;
++    const int c = rr / UC, dd = rr - c * UC;
++    const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
++    const float* su = m.a[0].s_up;
++    uint2 w8[P][UQ];
++    float d8[P][UQ];
++    float rv[P][T], wn[P];
++#pragma unroll
++    for (int p = 0; p < P; ++p) {
++        const int d = (bx * P + p) * UC + dd, i = c * N + d;
++        const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
++#pragma unroll
++        for (int u = 0; u < UQ; ++u) {
++            w8[p][u] = ntload2(w2 + q + 4 * u);
++            d8[p][u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)];
++        }
++        wn[p] = m.a[0].w_norm[i];
++#pragma unroll
++        for (int k = 0; k < T; ++k) rv[p][k] = m.a[k].R[i];
++    }
++    if (t < T * HC) {
++        const int k = t / HC, cs = t - k * HC;
++        const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
++        rs[k][cs] = rsqrtf(s / (float) N + m.a[k].eps);
++        if (bx == 0) m.a[k].rs[cs] = rs[k][cs];
++    }
++    __syncthreads();
++    for (int idx = t; idx < T * PR; idx += TH) {
++        const int k = idx / PR, j = idx - k * PR;
++        const float* pp = m.part + (size_t) k * 2 * HC * PR + j;
++        float s = 0.0f;
++#pragma unroll
++        for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], pp[(2 * cc) * PR] + pp[(2 * cc + 1) * PR], s);
++        if (j < LR) {
++            const float x = s / (float) HC;
++            lo[k][j] = x / (1.0f + __expf(-x));
++            if (bx == 0) m.a[k].lo[j] = lo[k][j];
++        } else if (bx == 0 && m.a[0].w_inject != nullptr) {
++            m.a[k].inject_out[j - LR] = s;
++        }
++    }
++    __syncthreads();
++    for (int idx = t; idx < T * (LR / 4); idx += TH) {
++        const int k = idx / (LR / 4), f = idx - k * (LR / 4);
++        const float4 v = *reinterpret_cast<const float4*>(&lo[k][4 * f]);
++        quant4(v, &loq[k][f], &lod[k][f >> 3], (f & 7) == 0);
++    }
++    __syncthreads();
++#pragma unroll
++    for (int p = 0; p < P; ++p) {
++        const int bxp = bx * P + p, d = bxp * UC + dd, i = c * N + d;
++        float acc[T];
++#pragma unroll
++        for (int k = 0; k < T; ++k) {
++            float a = 0.0f;
++#pragma unroll
++            for (int u = 0; u < UQ; ++u) {
++                const int j = (q + 4 * u) * 8;
++                a = fmaf(d8[p][u] * lod[k][j >> 5], (float) dot8i(w8[p][u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
++            }
++            a += __shfl_xor_sync(0xffffffffu, a, 1);
++            a += __shfl_xor_sync(0xffffffffu, a, 2);
++            acc[k] = a;
++        }
++        if (q == 0) {
++#pragma unroll
++            for (int k = 0; k < T; ++k) {
++                const FusedGrArgs& a = m.a[k];
++                float r = rv[p][k];
++                if (a.apply) {
++                    r = fmaf(a.bo_prev[d], 2.0f * sigm(a.inj_prev[c] / (float) HC), r);
++                    a.R_out[i] = r;
++                }
++                g[k][c][dd] = r * wn[p] * rs[k][c] * sigm(acc[k]);
++            }
++        }
++        __syncthreads();
++        if (t < T * UC) {
++            const int k = t / UC, col = t - k * UC;
++            float s = 0.0f;
++#pragma unroll
++            for (int cc = 0; cc < HC; ++cc) s += g[k][cc][col];
++            m.a[k].mixed[bxp * UC + col] = s / (float) HC;
++        }
++        if (m.a[0].q8_mixed != nullptr) q8_tail<T>(m, bxp * UC);
++        __syncthreads();   // g is reused by the next group
++    }
++}
++
++template <int T, int P>
++__global__ void __launch_bounds__(TH) rdna_gr_up_a8_multi(RdnaGr m) {
++    up_a8_multi_body<T, P>(m, blockIdx.x);
++}
++
++// STRATA_RDNA_GR_UP_P = 2 / 4 / 8: column groups per up block (default 1 = the original kernel);
++// STRATA_RDNA_GR_RW = 1 / 4: rows per wave in the int8 down kernel (default 2)
++inline int rdna_up_p() {
++    static const int p = [] { const char* v = std::getenv("STRATA_RDNA_GR_UP_P"); const int x = v ? std::atoi(v) : 1; return (x == 2 || x == 4 || x == 8) ? x : 1; }();
++    return p;
++}
++inline int rdna_rw() {
++    static const int r = [] { const char* v = std::getenv("STRATA_RDNA_GR_RW"); const int x = v ? std::atoi(v) : 2; return (x == 1 || x == 4) ? x : 2; }();
++    return r;
++}
++
+ template <int T, bool Q8 = false, bool A8 = false>
+ __global__ void __launch_bounds__(TH) rdna_gr_up(RdnaGr m) {
+     up_body<T, Q8, A8>(m, blockIdx.x);
+@@ -501,10 +623,17 @@ template <int T>
+ __global__ void __launch_bounds__(TH) rdna_gr_fused(RdnaGr m) {
+     constexpr int NBX = LR / (2 * WV) + 1;
+     const uint64_t t0 = (uint64_t) wall_clock64();
+-    const int b = (int) blockIdx.x;
+-    down_a8_body<T, 2>(m, b % NBX, b / NBX);
++    // qwen4 fork: persistent - a grid smaller than the tile count loops over the tiles (the 7900 XT co-resides 84
++    // blocks, the read has 136 down tiles and 128 up tiles), so the read is one launch on every card
++    for (int b = (int) blockIdx.x; b < NBX * 2 * HC; b += (int) gridDim.x) {
++        down_a8_body<T, 2>(m, b % NBX, b / NBX);
++        __syncthreads();
++    }
+     if (!grid_barrier_bounded(m.bar, gridDim.x, t0)) return;
+-    if (b < UB) up_body<T, true, true>(m, b);
++    for (int b = (int) blockIdx.x; b < UB; b += (int) gridDim.x) {
++        up_body<T, true, true>(m, b);
++        __syncthreads();
++    }
+ }
+ 
+ // The fused read is asked for with STRATA_GR_FUSED=1 only (any other value, 0 included, leaves it off and allocates nothing).
+@@ -533,16 +662,28 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
+                 constexpr bool kWin = false;
+ #endif
+                 const PersistentGridPlan plan = compute_safe_persistent_grid(cus, per > 0 ? per : 1, kFusedBlocks, kWin);
+-                g_gr_can_fuse[dev] = plan.can_fuse_fixed ? 2 : 1;
++                g_gr_grid[dev] = plan.can_fuse_fixed ? kFusedBlocks : plan.safe_blocks;
++                g_gr_can_fuse[dev] = g_gr_grid[dev] >= 8 ? 2 : 1;
++                std::fprintf(stderr, "strata rdna_gr: fused read %s, %d co-resident blocks of %d tiles (%d CUs x %d blocks/CU)\n",
++                             g_gr_can_fuse[dev] == 2 ? "ON (persistent)" : "off", g_gr_grid[dev], kFusedBlocks, cus, per);
+             }
+             if (g_gr_can_fuse[dev] == 2) {
+-                rdna_gr_fused<T><<<kFusedBlocks, TH, 0, st>>>(m);
++                rdna_gr_fused<T><<<g_gr_grid[dev], TH, 0, st>>>(m);
+                 return;
+             }
+         }
+-        rdna_gr_down_a8<T, 2><<<dim3(LR / (2 * WV) + 1, 2 * HC), TH, 0, st>>>(m);
++        switch (rdna_rw()) {
++            case 1: rdna_gr_down_a8<T, 1><<<dim3(LR / (1 * WV) + 1, 2 * HC), TH, 0, st>>>(m); break;
++            case 4: rdna_gr_down_a8<T, 4><<<dim3(LR / (4 * WV) + 1, 2 * HC), TH, 0, st>>>(m); break;
++            default: rdna_gr_down_a8<T, 2><<<dim3(LR / (2 * WV) + 1, 2 * HC), TH, 0, st>>>(m); break;
++        }
+         if (sb) gpu_stamp(sb, si + 1, st);
+-        rdna_gr_up<T, true, true><<<UB, TH, 0, st>>>(m);
++        switch (rdna_up_p()) {
++            case 2: rdna_gr_up_a8_multi<T, 2><<<UB / 2, TH, 0, st>>>(m); break;
++            case 4: rdna_gr_up_a8_multi<T, 4><<<UB / 4, TH, 0, st>>>(m); break;
++            case 8: rdna_gr_up_a8_multi<T, 8><<<UB / 8, TH, 0, st>>>(m); break;
++            default: rdna_gr_up<T, true, true><<<UB, TH, 0, st>>>(m); break;
++        }
+         return;
+     }
+     rdna_gr_down<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);

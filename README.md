@@ -23,6 +23,11 @@
 
 无效方向也全部记录在[第 9 节](#9-实测无效的方向别浪费时间)，包括 4070 仓库 512K 补丁、`--lookup-chain`、分层连读、Q8 草稿、降温采样。
 
+> **2026-12-09 补充（务必先读第 12 节）**：本页顶部的数字都来自现役生产 exe（`0.1.73`，12-07 构建）。
+> 照下面步骤**自己从公开 PR #7774 重编**时，缺三个必需修正（#7835 / PLE 行数 / IQ2 down），
+> 且 q4_0-V 注意力补丁有一个"scale 可为负"的 bug；补齐后核级通过（k8v4 3.34×），但端到端仍不能与生产 exe 对齐。
+> 细节与证据见[第 12 节](#12-自建-pr-7774-树的必修项2026-12-09)。
+
 ## 环境
 
 | 项 | 值 |
@@ -222,6 +227,10 @@ hipBLASLt 的解码形状全命中（13,710 次 launch、0 fallback）。验证�
 
 结论：47K decode 的真实区间约 145–185 tok/s，想再上一个量级要靠更强的草稿器或 verify 路径改造，不是开关能解决的。
 
+- `STRATA_GFX11_DEFAULTS=0`（一次性关掉全部 25 个 gfx11 精确开关）：输出仍退化 → 不是某个快速内核的几何错。
+- gguf 侧补 `attn_qkv_gate` 拆分：本 pack 的 `index.txt` 里 qkv 与 gate 本来就已拆好，加了无变化。
+- 逐项单独编译验证、全部不是端到端退化原因的：`0001` prefill taps、`0003` q4opt 回移植、alesha DFlash2 四文件、jordan `rdna_gr` 几何补丁。
+
 ## 10. 许可与来源
 
 - 本仓库文档、脚本、补丁：MIT。
@@ -233,6 +242,10 @@ hipBLASLt 的解码形状全命中（13,710 次 launch、0 fallback）。验证�
 实测日期 2026-12-07，单机、单次冷启动；decode 读数受采样内容影响，比较时看配对样本。
 
 ## 11. prompt 注意力的 q4_0 V
+
+> ❗**本节 v1 的结论已作废（2026-12-09 更正）**：下面那张表的 +20.2% 是在一个**有 bug** 的补丁上测的
+> ——q4_0 的 scale 可以为负，而代码用 `vmax > 0` 判断，负 scale 时 `vup = 0`、V 全 0，端到端输出全是同一个 token。
+> 修好的版本在 `patches/0012`，核级已通过（k8v4 3.34×），但**端到端仍不能与生产 exe 对齐**，原因见[第 12 节](#12-自建-pr-7774-树的必修项2026-12-09)。
 
 **问题**：`--kv k8v4`（int8 K + q4_0 V）下，prompt 注意力跑的是老的 FP32 逐 cell 点积内核，占 47K prefill 的 26%，
 实测只有 5% 峰值。本仓早就有为 AMD 写的 WMMA 注意力（`qsa_prompt_attn.cu`），但入口守卫只收 "int8 K + int8 V"，
@@ -264,3 +277,65 @@ hipBLASLt 的解码形状全命中（13,710 次 launch、0 fallback）。验证�
    `no GPU kernels`，要自己补三处（`STRATA_D_FMTS`、`lds_down_ok`、`native_down_lds_kernel`）。
 
 `STRATA_PA_FAST=1` 端到端无收益（attention 此时是 K/V 带宽受限，393 GB/s @ 1.68 GB/次）。
+
+## 12. 自建 PR #7774 树的必修项（2026-12-09）
+
+公开 PR 树（`saatvik-viniak:qwen4-35b-a3b`，18d4670）里缺三样东西，而且**症状都是"输出退化"而不是报错**，
+不知道的话会以为是自己的配置错了：
+
+1. **`#7835`：q-split / attention-gate 写死 24 头**（`patches/0009`）
+   `split_q_kernel` / `gate_attn_kernel` 按 Flash-Next 的 24 头 × 256 维写；Qwen4 是 16 头，于是每个 token
+   多写 2048 个值，压到下一个 token 的 FP16 激活上 → prompt 尾部 logits 非有限（上游 issue #879），
+   表现为 503 或"输出全 0"。三处改动：`QSA_NH/QSA_HD/QSA_QW/QSA_QFULL` 常量 + 两个 kernel + 两个 launch。
+2. **PLE 表行数写死 320,001,536**（`patches/0010`）
+   Qwen4 的 `per_layer_token_embd` 是 `[128, 160003584]`（Q8_0 行 136 B → 21,760,487,616 B，和 engram-Q8_0 表示字节吻合）。
+   差一倍 → 模型把 prompt 读成随机字符串（实测它把一句英文描述成 "a random string"）。
+   改成 `kCompiledGeometry.ple_table_rows`，几何里给 Qwen4 160003584。
+3. **IQ2 系 down 内核缺失**（`patches/0011`）
+   GSQ-RCO 的逐层混用量化里 down 有 IQ2_XXS / IQ2_XS / IQ2_S（类型 16/17/22），公开树没有 →
+   启动直接 `layer 1's experts are ?/IQ2_XXS … no GPU kernels`。补 `STRATA_D_FMTS` 等三处。
+
+补齐这三项后引擎不崩、输出不再 NaN，但**质量仍不如现役生产 exe**（见下）。
+
+### q4_0-V 注意力补丁的 v2 与它的 bug（`patches/0012`）
+
+v1（`0004`）有一条真 bug：**q4_0 的 scale `d` 可以是负数**（ggml 的 `d = max / -8`），代码却用
+`vmax = fmaxf(vs, vs2)` 后 `vup = vmax > 0 ? 16384 / vmax : 0` —— 负 scale 时 `vup = 0`，V 全变 0，
+端到端表现就是"输出全是同一个 token"。v2 改成按 `|d|` 取界、符号留在 `pv` 里，并恢复
+"warp 的 64 维 = 两个 32 维组，tile j<2 用组 0、j≥2 用组 1"。
+
+**核级验收**（`patches/0013` 给 `hip_prompt_attn_wmma` 加了 k8v4 用例；V 池按真实形态生成：
+整行 256 值 → `fwht256` 旋转 → ggml q4_0 量化；老核 `qsa_decode_attn_batch` 作参照）：
+
+```bash
+build-pr7774.bat hip_prompt_attn_wmma
+HIP_VISIBLE_DEVICES=1 ./build-pr7774/hip_prompt_attn_wmma.exe 32768 1024 3
+```
+
+| 臂 | vs FP64（老核 / 新核） | 新 vs 老 | 速度 |
+|---|---|---:|---:|
+| k8v4，ctx 32768，1024 queries | 3.27e-06 / 7.77e-06 | 1.1e-05（1.4e-6 of scale） | 15.30 → **4.39 ms/chunk（3.34×）** |
+
+**但端到端仍对不齐生产 exe**：同一份 512K 配置、同一个 pack，生产 47K decode 253 tok/s 且输出连贯；
+自建树（三项必修都补齐）输出退化成重复词。日志上唯一的实质差异是自建树多打三行
+`strata expdec: down type 16/17/22 … not covered: the default kernel runs`（生产 exe 一行都没有）
+→ 两边专家 down 走的内核不同。而 `kExpModeDefault`、`expdec_down_ok`、`kExpFallback` 这三处判据在
+**v0.2.27 / v0.2.28 / v0.2.29 与 PR 树逐行相同**（已比对），所以不是版本问题，更像是生产那棵树的构建里
+有未记录的改动。**结论：本仓库不提供"替换生产 exe"的产物，只提供定位、补丁与证据。**
+
+### 验收方法（血泪）
+
+**不要用合成的 token ids 判断质量**。ids 无意义时模型本来就会输出重复 token，退化看不出来。用真实文本走 serve：
+
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json"   -d '{"model":"<name>","messages":[{"role":"user","content":"Say hello in 5 words and explain why."}],"max_tokens":160}'
+```
+
+连贯的 reasoning 才是通过；出现 `"1. 2. 5. 2. 3. 4…"`、`"The Word . The Word ."`、纯空白或数字串，就是数值坏了。
+
+### 本轮的负结果（都不用再试）
+
+`STRATA_GFX11_DEFAULTS=0`（关掉全部 25 个 gfx11 精确开关，输出仍退化）、
+我加的 gguf `attn_qkv_gate` 拆分（pack 里本来就拆好了，撤掉无变化）、
+`0001` prefill taps、`0003` q4opt 回移植、alesha 的 DFlash2 四文件、jordan 的 `rdna_gr` 几何补丁 ——
+逐个单独编译验证，**全部不是端到端退化的原因**。
