@@ -1,0 +1,13 @@
+diff --git a/engine/include/strata/kernels/rdna3_wddm_guard.hpp b/engine/include/strata/kernels/rdna3_wddm_guard.hpp
+index 6819d80..5c4f74a 100644
+--- a/engine/include/strata/kernels/rdna3_wddm_guard.hpp
++++ b/engine/include/strata/kernels/rdna3_wddm_guard.hpp
+@@ -17,7 +17,7 @@ namespace strata::kernels {
+ constexpr uint64_t kRdna3ClockHz = 100'000'000ULL;
+ 
+ /// Per-kernel GPU spin budget in 100 MHz ticks: 150 ms on Windows WDDM (13x margin below 2,000 ms TdrDelay), 1,500 ms on Linux.
+-constexpr uint64_t rdna3_spin_budget_ticks(bool windows_wddm) noexcept {
++__host__ __device__ constexpr uint64_t rdna3_spin_budget_ticks(bool windows_wddm) noexcept {
+     return windows_wddm ? (150ULL * (kRdna3ClockHz / 1000ULL)) : (1500ULL * (kRdna3ClockHz / 1000ULL));
+ }
+ 

@@ -1,0 +1,206 @@
+0004 / 0005 补丁说明：让 gfx11 的 WMMA prompt 注意力接受 q4_0 V（--kv k8v4）
+生成日期：2026-12-09　生成方：CherryStudio 编程智能体（在 D:\StrataSrc\strata-engine 上改好后导出的补丁）
+基线：abddba1313-art/Strata-1 @ 6a6db7f（2026-11-23）+ 补丁 0001/0002
+
+======================================================================
+一、这是什么、解决什么
+======================================================================
+现象：47K prompt 的 prefill 里，qsa attention 相位占 26%（3,391 ms），实测只有 4.7 TFLOPS
+      （约峰值的 5%）。原因不是没有快速核——仓库里早有 prompt_attn_wmma_kernel（AMD 专用 WMMA 实现），
+      而是入口守卫只收「int8 K + int8 V」，而现役配置是 --kv k8v4（int8 K + q4_0 V），v_q4 != nullptr
+      直接被拒，于是全部落回 FP32 的 qsa_decode_attn_batch。
+证据：把 --kv 换成 int8（int8 V）后同一 exe 的 qsa attn 立刻 3,391 → 1,075 ms，prefill +27%；
+      但 decode 257 → 159 tok/s（-38%，int8 V 每行 512 B 对 q4_0 的 144 B，decode 是 KV 带宽受限）。
+      所以不能改格式，只能让快速核认 q4_0 V —— 这就是本补丁。
+
+本补丁做的事：给 prompt_attn_wmma_kernel 增加 q4_0 V 支持，使 --kv k8v4 也能走 WMMA 路径。
+预期（核级实测，非推算）：同一数据下 WMMA 比 FP32 快 2.83~3.24 倍，与 FP32 的最大相对偏差 1.8e-6。
+预期（端到端推算）：k8v4 下 qsa attn 3,391 → ~1,180 ms，prefill 12,958 → ~10,750 ms，
+      3,645 → ~4,390 tok/s（+20%），decode 一个字节不变。
+
+======================================================================
+二、文件清单
+======================================================================
+D:\StrataSrc\patches\0004-qsa-prompt-attn-q4v.patch        必打。内核改动（engine/src/kernels/cuda/qsa_prompt_attn.cu）
+D:\StrataSrc\patches\0005-qsa-attn-bench-q4parity.patch     选打。核级基准/对拍（engine/bench/qsa_prompt_attn_sm70_bench.cpp）
+
+0004 = 7 个 hunk，约 60 行有效新增；不动 CUDA 路径、不动 int8 V 路径的算术。
+0005 = 给基准加 QSA_BENCH_NEW_ONLY=1（只跑 WMMA，跳过在本卡上加载失败的 FP32 参考）与 --q4-parity
+       （同一批码写成 int8 池和 q4_0 块，两路对拍）。0.1.73 的 bench 文件若与 11-23 差异大，可以不打 0005，
+       验收改用下文的「线上相位表」办法。
+
+======================================================================
+三、怎么打
+======================================================================
+在引擎源码树根目录：
+    git apply --check D:\StrataSrc\patches\0004-qsa-prompt-attn-q4v.patch   # 先干跑
+    git apply         D:\StrataSrc\patches\0004-qsa-prompt-attn-q4v.patch
+或（没有 git）：
+    patch -p1 < /path/to/0004-qsa-prompt-attn-q4v.patch
+
+补丁是基于 11-23 基线的上下文，0.1.73 的同一文件如果已经变过，git apply 可能拒绝。
+被拒就手工改，7 处，按下面的锚点找（都在 engine/src/kernels/cuda/qsa_prompt_attn.cu）：
+
+  [1] 结构体 SmemWT 里，找到
+        float vs[4][WCH];            // V scale per (group, cell)
+      在它下面加
+        float vs2[4][WCH];           // q4_0 V: the second 32-dim group of the wave's 64 dims
+
+  [2] 函数 i8_to_h 之后（同一处作用域），加两个小工具：
+        __device__ __forceinline__ uint32_t q4_lo4(uint32_t w) {
+            uint32_t r = 0;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) r |= (uint32_t)(uint8_t)(int8_t)((int)((w >> (8*i)) & 0xFu) - 8) << (8*i);
+            return r;
+        }
+        __device__ __forceinline__ uint32_t q4_hi4(uint32_t w) {   // 同上，取高 nibble
+            uint32_t r = 0;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) r |= (uint32_t)(uint8_t)(int8_t)((int)(((w >> (8*i)) >> 4) & 0xFu) - 8) << (8*i);
+            return r;
+        }
+
+  [3] prompt_attn_wmma_body 里，紧跟
+        const int col = lane & 15, half = lane >> 4;
+        const int dim0 = warp * 64;
+      加
+        const bool vq4 = p.v_q4 != nullptr;
+
+  [4] struct Chunk 加一个成员 float vsc2;（和 vsc 并列）；
+      fetch() 里，把原来无条件读 p.v_q / p.v_scale 的那几行改成：
+        if (row >= 0) {
+            if (vq4) {                    // 本波的两个 q4_0 块：{fp16 d, 16 字节 nibble}
+                const uint8_t* base = p.v_q4 + row * (HD / QK4_0) * sizeof(block_q4_0)
+                                    + (size_t)(warp * 2) * sizeof(block_q4_0);
+                const block_q4_0* b0 = reinterpret_cast<const block_q4_0*>(base);
+                const block_q4_0* b1 = reinterpret_cast<const block_q4_0*>(base + sizeof(block_q4_0));
+                d.vsc  = __half2float(__ushort_as_half(b0->d));
+                d.vsc2 = __half2float(__ushort_as_half(b1->d));
+                uint32_t w0[4], w1[4];
+                for (int i = 0; i < 4; ++i) {
+                    const uint16_t* q0 = reinterpret_cast<const uint16_t*>(b0->qs) + 2 * i;
+                    const uint16_t* q1 = reinterpret_cast<const uint16_t*>(b1->qs) + 2 * i;
+                    w0[i] = (uint32_t)q0[0] | ((uint32_t)q0[1] << 16);
+                    w1[i] = (uint32_t)q1[0] | ((uint32_t)q1[1] << 16);
+                }
+                d.v[0] = make_uint4(w0[0], w0[1], w0[2], w0[3]);
+                d.v[1] = make_uint4(w1[0], w1[1], w1[2], w1[3]);
+            } else {
+                ...原来的 int8 读法（p.v_q / p.v_scale / d.v[0..3] / d.vsc）...
+            }
+        }
+
+  [5] chunk() 里搬 V 进 LDS 的那一段，加一个 vq4 分支：
+        if (vq4) {
+            uint8_t* d8 = &S.v[warp][lane][0];
+            const uint32_t w0[4] = {cd.v[0].x, cd.v[0].y, cd.v[0].z, cd.v[0].w};
+            const uint32_t w1[4] = {cd.v[1].x, cd.v[1].y, cd.v[1].z, cd.v[1].w};
+            for (int i = 0; i < 4; ++i) {   // 块 0 -> 维度 0..31（低 nibble 0..15，高 nibble 16..31），块 1 -> 32..63
+                *reinterpret_cast<uint32_t*>(d8 +  4*i)      = q4_lo4(w0[i]);
+                *reinterpret_cast<uint32_t*>(d8 + 16 + 4*i)  = q4_hi4(w0[i]);
+                *reinterpret_cast<uint32_t*>(d8 + 32 + 4*i)  = q4_lo4(w1[i]);
+                *reinterpret_cast<uint32_t*>(d8 + 48 + 4*i)  = q4_hi4(w1[i]);
+            }
+            S.vs[warp][lane]  = cd.vsc;
+            S.vs2[warp][lane] = cd.vsc2;
+        } else if (TR >= 2) { ...原来的 72 字节 8 个 uint2 写... }
+          else              { ...原来的 uint4 写... }
+        （原来的 S.vs[warp][lane] = cd.vsc; 保留在 int8 的两个分支里，别留在公共尾部）
+
+  [6] p.v 段落：vmax 改成同时考虑两组
+        float vmax = vq4 ? fmaxf(S.vs[warp][lane], S.vs2[warp][lane]) : S.vs[warp][lane];
+      k 循环里在原来算 ah/al 之后，加第二组（仅 vq4 时计算）：
+        if (vq4) {
+            const float pv2 = (!TR || col < G ? S.p[col][cb+i] : 0.0f) * (S.vs2[warp][cb+i] * vup);
+            const _Float16 hi2 = (_Float16) pv2;
+            ah2[i] = hi2;  al2[i] = (_Float16)(pv2 - (float) hi2);
+        }
+      并在循环后加 if (!vq4) { ah2 = ah; al2 = al; }
+      j 循环里用     const wh8 a_hi = j < 2 ? ah : ah2, a_lo = j < 2 ? al : al2;
+      替换原来的 wmma_f16(ah, b, ...) / wmma_f16(al, b, ...) 的 A 操作数。
+
+  [7] 两处入口守卫（qsa_prompt_attn_batch_gated 与 qsa_prompt_attn_batch 的 #if defined(__HIPCC__) 分支），
+      把
+        pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
+        pools.k_q4 == nullptr && pools.v_q4 == nullptr && ...
+      改成
+        pools.k_q != nullptr && (pools.v_q4 != nullptr || (pools.v_q != nullptr && pools.v_scale != nullptr)) &&
+        pools.k_scale != nullptr && pools.k_q4 == nullptr && ...
+
+======================================================================
+四、编译
+======================================================================
+0.1.73 的构建本来就是 q4_lite 几何（BUILD.json: pr7774-18d4670 q4_lite），不需要额外开关。
+如果换到别的树（例如 11-23 基线），必须加 -DSTRATA_GEOMETRY=q4_lite，否则引擎报
+"native experts: expert geometry is not whole blocks"（默认几何是 flash_next 的 2560/640）。
+
+======================================================================
+五、验收（两档：核级 + 线上）
+======================================================================
+A. 核级（快，改完先跑这个；需要 0005 补丁，或 0.1.73 自带等价 bench）
+   hip_qsa_prompt_attn_bench.exe 32768 1024 5
+   期望：int8 KV 行 fp32 ~13.9 ms / WMMA ~3.6 ms（3.8x）
+         K8V4 行   fp32 ~13.7 ms / WMMA ~4.2 ms（3.2x），max|old-new| ~4e-7（≈1.8e-6 相对）
+   如果 K8V4 行的 WMMA 列还是 0 ms 或 "refused"：守卫没改全（第 [7] 处两处都要改）。
+   可选：--q4-parity 32768 512（同一批码两路对拍，期望 0.57% 元素有差、最大相对 0.2%，属 fp16 舍入级）
+
+B. 线上（真正要的）
+   同一 exe、同一 47K ids、冷启动，只加 STRATA_PREFILL_TIMING=1：
+     D:\Strata\_tests\up0228\pf_timing.py（EXE/CFG 环境变量可指向自己的 exe 与配置）
+   看相位表这一项：
+     改前 qsa attn ~3,391 ms（26%），prefill ~3,645 tok/s
+     改后 qsa attn ~1,100~1,250 ms，prefill ~4,300~4,450 tok/s（+18~22%）
+     其余相位应基本不动。
+C. 质量
+   本次改动与 FP32 的差是「求和顺序 + fp16 hi/lo 舍入」级（1.8e-6 相对），与仓库里该核替换 FP32 时
+   声明的 KL 0.0003 同级；建议照旧跑一次 needle / teacher-forced top-1 门，别只看 tok/s。
+
+======================================================================
+六、开关与回滚
+======================================================================
+最省事的回退（不重编译）：STRATA_HIP_WMMA=0 —— 直接回到 0.1.73 现状（FP32 注意力），
+  这正是没有本补丁时的行为，可用于同 exe A/B。
+彻底回退：git checkout engine/src/kernels/cuda/qsa_prompt_attn.cu（或反向打补丁）。
+代码级一键关：把 [3] 的 const bool vq4 = p.v_q4 != nullptr; 改成 const bool vq4 = false;（守卫仍会收 k8v4，
+  于是 kernel 会按 int8 读 q4 池 —— 不要这么做，只在调试时用；正确做法是回退守卫）。
+
+======================================================================
+七、前置条件与风险
+======================================================================
+1) 只处理 HD 256 / G = n_head/n_head_kv ≤ 16 的几何（文件里的 static_assert 已经卡住）；本模型 16/2、HD 256 ✓。
+2) 只对「int8 K + q4_0 V（k8v4）」和「int8 K + int8 V（int8）」生效；--kv q4_0（K 也是 q4_0）仍走老路。
+3) q4_0 的 scale 是 per-32（每波 64 维 = 2 组），int8 是 per-64；所以 q4 路径的 p.v 多构造一组 A 片段，
+   代价已在核级数字里（比 int8 慢约 16%），换来的是 decode 不用改格式。
+4) 若 0.1.73 的 prompt_attn_wmma_kernel 已经改过结构（例如 PA_ROW/PA_KL 宏或 S.v 布局不同），
+   不要把补丁硬打，按第三节目录手工搬这 7 处逻辑，保持「nibble → 精确 int8 码 → 同 layout 进 LDS」这一条不变。
+
+======================================================================
+八、本轮实测记录（gfx1100 / RX 7900 XT，2026-12-09）
+======================================================================
+核级（ctx 32768，cap 2051 cell/query，q4_lite 几何）：
+  nq 1024: int8  13.99 → 3.63 ms (3.86x) | k8v4 13.70 → 4.22 ms (3.24x) | 最大偏差 4.3e-7
+  nq 4096: int8  53.56 → 15.99 ms (3.35x)| k8v4 51.37 → 18.13 ms (2.83x)| 最大偏差 4.4e-7
+线上（47K，生产 exe，只换 --kv 做对照）：
+  k8v4  : qsa attn 3,391 ms / prefill 3,645 tok/s / decode 257.5 tok/s
+  int8  : qsa attn 1,075 ms / prefill 4,630 tok/s / decode 158.8 tok/s   ← 快速核解锁的证据，但 decode 掉了
+  → 本补丁的目标：拿 int8 那一行的 qsa attn，同时保住 k8v4 那一行的 decode。
+
+======================================================================
+四之补、若还要能编核级基准（0005）—— 构建系统加 3 行
+======================================================================
+0.1.73 的 engine/cmake/strata_gpu_engine.cmake 里，HIP 测试区（找 hip_pf_cover_test 那段）旁边加：
+
+    add_executable(hip_qsa_prompt_attn_bench bench/qsa_prompt_attn_sm70_bench.cpp)
+    target_include_directories(hip_qsa_prompt_attn_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(hip_qsa_prompt_attn_bench PRIVATE strata_kernels strata_hip_runtime)
+
+（0.1.73 可能已经有 CUDA 侧的同名目标 qsa_prompt_attn_sm70_bench，别重复定义；只要 HIP 版。）
+
+======================================================================
+四之补二、0.1.73 源码树不在本机（凭据）
+======================================================================
+D:\Strata\engine-qwen4-0.1.73-q4lite\BUILD.json 写着：
+    "source": "pr7774-18d4670 q4_lite", "rocm": "10.2.0a20260930", "hipblaslt_version": 100500
+那是私有仓 pr7774 的一个提交，本机只有发行二进制（strata.exe + dll），源码树在 2026-12-08 的清理里被删、
+未推送、不可恢复。所以「打到 0.1.73 上」只能在拿到该树（或拿私有仓 18d4670）之后做；
+本机唯一能打的是 11-23 基线树 D:\StrataSrc\strata-engine（补丁已在那里改好并验证）。

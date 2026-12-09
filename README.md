@@ -4,16 +4,22 @@
 
 | 项目 | 结果 |
 |---|---:|
-| 47K 冷读 prefill | **4,065 tok/s** |
-| 511K 冷读 prefill（510,971 token） | **3,172 tok/s**（161.5 s） |
-| 47K decode（DFlash2 spec4 conf0，temp 1.0） | 145–185 tok/s |
-| 代码复制任务 decode | 207–228 tok/s |
+| 47K 冷读 prefill（本版，q4_0-V 注意力补丁 + hipBLASLt 表） | **4,676 tok/s**（10.05 s；上一版 3,763） |
+| 503K 冷读 prefill（503,422 token） | **3,546 tok/s**（141.96 s；上一版 3,172） |
+| 47K decode（MTP spec 4） | 232.7 tok/s（256 token） |
+| 47K decode（DFlash2 spec4 conf0，上一版） | 253.0 tok/s（256 token，接受 74.9%） |
 
-三个真正有效的改动，按收益排序：
+四个真正有效的改动，按收益排序：
 
-1. **hipBLASLt 调优表补 Qwen4 形状**：47K prefill +30.6%，decode +5.7%。[→ 1](#1-hipblaslt-表)
-2. **DFlash2 草稿器移植**：46.9K decode +22.5%（151.4 → 185.5）。[→ 2](#2-dflash2)
-3. **prefill 块输入 taps 修正**（`patches/0001`）：`--draft-tap block-input` 时 prompt 侧 taps 语义与 pack 对齐。[→ 3](#3-prefill-块输入-taps)
+1. **prompt 注意力走 WMMA（`patches/0004`，本版新增）**：现役 `--kv k8v4` 被快速核的守卫拒掉，回退 FP32 逐 cell 内核；
+   给它加上 q4_0 V 支持后 qsa attention 3,400 → 1,502 ms，**47K prefill +24%**，decode 不变。[→ 11](#11-prompt-注意力的-q4_0-v)
+2. **hipBLASLt 调优表补 Qwen4 形状**：47K prefill +30.6%，decode +5.7%。[→ 1](#1-hipblaslt-表)
+3. **DFlash2 草稿器移植**：46.9K decode +22.5%（151.4 → 185.5）。[→ 2](#2-dflash2)
+4. **prefill 块输入 taps 修正**（`patches/0001`）：`--draft-tap block-input` 时 prompt 侧 taps 语义与 pack 对齐。[→ 3](#3-prefill-块输入-taps)
+
+> 本版注意：用公开 PR #7774 树（`saatvik-viniak:qwen4-35b-a3b`，18d4670）自行编译时，DFlash2 草稿接受率是 **0**
+> （0/315、0/189，spec 2/4/6、causal/noncausal 都试过；同一 pack 在生产 exe 上 47–75%）。原因未查明，所以本版配置改用
+> **MTP**（`--mtp`，本机重建的 498 MB 草稿，47K 接受 192/192），decode 232.7 vs DFlash2 的 253.0，prefill 仍是 +24%。
 
 无效方向也全部记录在[第 9 节](#9-实测无效的方向别浪费时间)，包括 4070 仓库 512K 补丁、`--lookup-chain`、分层连读、Q8 草稿、降温采样。
 
@@ -27,7 +33,7 @@
 | 引擎 | Strata 0.1.73 `q4_lite`（qwen4exp，PR #7774 树，commit 18d4670 基线） |
 | ROCm | TheRock 10.2.0a20260930 Python wheel，clang 24，Ninja |
 | 模型 | Qwen4-35B-A3B GSQ-RCO IQ3_XXS，hidden 2048，40 层 trunk + 256 专家/层（10,240 个，11.28 GiB 全驻显存） |
-| 草稿 | DFlash2 q4_0-selq4（222 MB），`--spec 4 --draft-conf 0.0` |
+| 草稿 | MTP 自建（`--mtp`，498 MB，`--spec 4`）；上一版为 DFlash2 q4_0-selq4（222 MB） |
 
 ## 1. hipBLASLt 表
 
@@ -225,3 +231,36 @@ hipBLASLt 的解码形状全命中（13,710 次 launch、0 fallback）。验证�
 - Qwen4 权重与 DFlash2 checkpoint 各有自己的许可（Apache-2.0 / 见模型卡），本仓库不包含权重。
 
 实测日期 2026-12-07，单机、单次冷启动；decode 读数受采样内容影响，比较时看配对样本。
+
+## 11. prompt 注意力的 q4_0 V
+
+**问题**：`--kv k8v4`（int8 K + q4_0 V）下，prompt 注意力跑的是老的 FP32 逐 cell 点积内核，占 47K prefill 的 26%，
+实测只有 5% 峰值。本仓早就有为 AMD 写的 WMMA 注意力（`qsa_prompt_attn.cu`），但入口守卫只收 "int8 K + int8 V"，
+`v_q4 != nullptr` 直接返回 false。
+
+**改法**（`patches/0004`，7 hunk / 净新增 60 行，只动 `qsa_prompt_attn.cu`）：
+
+- `SmemWT` 加第二组 32 维 scale（`vs2[4][WCH]`），q4_0 块的两个 scale 组各用一半；
+- `q4_lo4/q4_hi4` 把 q4_0 的 4 字节 nibble 展开成 4 个精确 int8 码（和 int8 池 byte-for-byte 相同）；
+- `fetch()` 在 `v_q4 != nullptr` 时读本波的两个 q4_0 块，`chunk()` 展开进同一 LDS layout；
+- 入口守卫放行 "K int8 + V 为 q4_0"。
+
+**实测**（46,999 token，k8v4，同 exe 切 `STRATA_HIP_WMMA=0/1`，hipBLASLt 100500）：
+
+| 臂 | qsa attn | prefill |
+|---|---:|---:|
+| `STRATA_HIP_WMMA=0`（老 FP32 内核） | 3,128 ms | 3,858 tok/s |
+| 默认（WMMA + q4_0 V） | **1,502 ms** | **4,636 tok/s（+20.2%）** |
+| 生产 exe（上一版，DFlash2） | 3,399 ms | 3,574 / 3,763 tok/s |
+
+核级对拍：`hip_qsa_prompt_attn_bench` 同形状 int8 3.72×、k8v4 **3.21×**，与 FP32 偏差 4.3e-7（相对 1.8e-6）。
+
+**两个必踩的坑**：
+
+1. **必须用生产的 hipBLASLt 运行时**。用 ROCm 7.2 的 `hipblaslt.dll`（runtime 100202）时引擎打印
+   `version mismatch: file=100500 runtime=100202; using hipBLASEx`，表被拒，同一 exe 的 47K 只剩 2,940 tok/s。
+   把生产的 `rocm/bin/libhipblaslt.dll` 复制成 `rocm/bin/hipblaslt.dll` 后跳到 4,600。
+2. 公开树缺 IQ2 系 down 内核（16/17/22），GSQ-RCO 的逐层混用量化一启动就报
+   `no GPU kernels`，要自己补三处（`STRATA_D_FMTS`、`lds_down_ok`、`native_down_lds_kernel`）。
+
+`STRATA_PA_FAST=1` 端到端无收益（attention 此时是 K/V 带宽受限，393 GB/s @ 1.68 GB/次）。

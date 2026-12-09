@@ -1,0 +1,136 @@
+diff --git a/engine/bench/qsa_prompt_attn_sm70_bench.cpp b/engine/bench/qsa_prompt_attn_sm70_bench.cpp
+index 74f5475..1c4e230 100644
+--- a/engine/bench/qsa_prompt_attn_sm70_bench.cpp
++++ b/engine/bench/qsa_prompt_attn_sm70_bench.cpp
+@@ -158,41 +158,128 @@ void run(int fmt, int64_t ctx, int64_t nq, int reps) {
+             for (int64_t t0 = 0; t0 < nqi; t0 += batch)
+                 k::qsa_decode_attn_batch(d_q + t0 * NH * HD, pl, d_ids + t0 * cap, d_steps + t0 * k::kStepCount, cap,
+                                          s, scratch, d_old + t0 * NH * HD, std::min(batch, nqi - t0), nullptr);
+         };
+         auto new_run = [&]() {
+             if (!k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_new, nqi, nullptr)) {
+                 std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools\n");
+                 std::exit(2);
+             }
+         };
+-        old_run(); new_run();
++        const bool new_only = std::getenv("QSA_BENCH_NEW_ONLY") != nullptr;
++        if (!new_only) old_run();
++        new_run();
+         ck(cudaDeviceSynchronize(), "run");
+         std::vector<float> o((size_t) (nqi * NH * HD)), nw(o.size());
+         ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
+         ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
+         double diff = 0, scale = 0;
+-        for (size_t i = 0; i < o.size(); ++i) {
++        if (!new_only) for (size_t i = 0; i < o.size(); ++i) {
+             diff = std::max(diff, (double) std::fabs(o[i] - nw[i]));
+             scale = std::max(scale, (double) std::fabs(o[i]));
+         }
+-        const float ms_old = time_ms(old_run, reps), ms_new = time_ms(new_run, reps);
++        const float ms_old = new_only ? 0.0f : time_ms(old_run, reps), ms_new = time_ms(new_run, reps);
+         std::printf("q %5lld: fp32 %8.3f ms   volta %8.3f ms   %5.2fx   max|old-new| %.3g (%.2g of scale)\n",
+                     (long long) nqi, ms_old, ms_new, ms_old / ms_new, diff, scale > 0 ? diff / scale : 0.0);
+     }
+     cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
+     cudaFree(scratch);
+     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
+     cudaFree((void*) pl.v_q4);
+     cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
+ }
+ }  // namespace
+ 
++// The q4_0 V path against the int8 V path on the SAME numbers: the V codes are all in [-8, 7] and every scale is
++// 0.01, so the q4_0 blocks hold exactly the int8 pool's values.  The two kernels then do the same WMMA arithmetic in
++// the same order and must agree bit for bit; the timing of both is printed beside the difference.
++static int q4_parity(int64_t ctx, int64_t nq) {
++    const k::QsaShapes s = k::qsa_real_shapes();
++    const int64_t HD = s.head_dim, NH = s.n_head, NKV = s.n_head_kv, PS = s.page_size;
++    const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
++    const int64_t cap = k::qsa_selection_width(ctx, s);
++    std::mt19937 rng(4242);
++    std::normal_distribution<float> nd(0.f, 1.f);
++    std::uniform_int_distribution<int> code(-8, 7);
++    const uint16_t dsc = f2h(0.01f);
++    std::vector<int8_t> kq((size_t) rows * HD), vq((size_t) rows * HD);
++    std::vector<uint16_t> ks((size_t) rows * 4), vs((size_t) rows * 4);
++    for (auto& x : kq) x = (int8_t) code(rng);
++    for (auto& x : vq) x = (int8_t) code(rng);
++    for (auto& x : ks) x = dsc;
++    for (auto& x : vs) x = dsc;
++    std::vector<uint8_t> vq4((size_t) rows * (HD / 32) * 18);
++    for (int64_t r = 0; r < rows; ++r)
++        for (int64_t b = 0; b < HD / 32; ++b) {
++            uint8_t* blk = vq4.data() + (size_t) (r * (HD / 32) + b) * 18;
++            blk[0] = (uint8_t) (dsc & 0xFF);
++            blk[1] = (uint8_t) (dsc >> 8);
++            for (int j = 0; j < 16; ++j) {
++                const int lo = vq[(size_t) (r * HD + b * 32 + j)] + 8;          // element j: low nibble
++                const int hi = vq[(size_t) (r * HD + b * 32 + 16 + j)] + 8;     // element j + 16: high nibble
++                blk[2 + j] = (uint8_t) ((lo & 0xF) | ((hi & 0xF) << 4));
++            }
++        }
++    std::vector<int32_t> table(pages), ids((size_t) (nq * cap)), steps((size_t) (nq * k::kStepCount));
++    for (int64_t i = 0; i < pages; ++i) table[(size_t) i] = (int32_t) i;
++    std::shuffle(table.begin(), table.end(), rng);
++    std::vector<float> q((size_t) (nq * NH * HD));
++    for (auto& x : q) x = nd(rng) * 2.0f;
++    for (int64_t i = 0; i < nq; ++i) {
++        const int64_t pos = ctx - nq + i, nkv = pos + 1;
++        const int64_t w = k::qsa_selection_width(nkv, s);
++        steps[(size_t) (i * k::kStepCount + k::kStepWidth)] = (int32_t) w;
++        int32_t* sel = ids.data() + i * cap;
++        for (int64_t c = 0; c < w; ++c) sel[c] = (int32_t) (w == nkv ? c : (c * 7 + i * 13) % nkv);
++    }
++    k::QsaAttnPools a, b;
++    a.k_q = up(kq); a.v_q = up(vq); a.k_scale = up(ks); a.v_scale = up(vs);
++    b.k_q = a.k_q; b.k_scale = a.k_scale; b.v_q4 = up(vq4);
++    a.page_table = b.page_table = up(table);
++    const int32_t* d_ids = up(ids);
++    const int32_t* d_steps = up(steps);
++    const float* d_q = up(q);
++    float* oa = nullptr;
++    float* ob = nullptr;
++    ck(cudaMalloc(&oa, nq * NH * HD * 4), "malloc");
++    ck(cudaMalloc(&ob, nq * NH * HD * 4), "malloc");
++    const bool ok_a = k::qsa_prompt_attn_batch(d_q, a, d_ids, d_steps, cap, s, oa, nq, nullptr);
++    const bool ok_b = k::qsa_prompt_attn_batch(d_q, b, d_ids, d_steps, cap, s, ob, nq, nullptr);
++    ck(cudaDeviceSynchronize(), "run");
++    std::vector<float> va_, vb_;
++    va_.resize((size_t) (nq * NH * HD));
++    vb_.resize(va_.size());
++    ck(cudaMemcpy(va_.data(), oa, va_.size() * 4, cudaMemcpyDeviceToHost), "down");
++    ck(cudaMemcpy(vb_.data(), ob, vb_.size() * 4, cudaMemcpyDeviceToHost), "down");
++    double diff = 0, scale = 0;
++    size_t ndiff = 0, ndiff_lo = 0, ndiff_hi = 0;
++    for (size_t i = 0; i < va_.size(); ++i) {
++        const double d = std::fabs((double) va_[i] - (double) vb_[i]);
++        if (d != 0) {
++            ++ndiff;
++            if ((i % (size_t) HD) % 64 < 32) ++ndiff_lo; else ++ndiff_hi;
++        }
++        diff = std::max(diff, d);
++        scale = std::max(scale, std::fabs((double) va_[i]));
++    }
++    const float ms_a = time_ms([&] { k::qsa_prompt_attn_batch(d_q, a, d_ids, d_steps, cap, s, oa, nq, nullptr); }, 5);
++    const float ms_b = time_ms([&] { k::qsa_prompt_attn_batch(d_q, b, d_ids, d_steps, cap, s, ob, nq, nullptr); }, 5);
++    std::printf("# q4-parity: ctx %lld cap %lld nq %lld | int8 %s %.3f ms | q4_0 %s %.3f ms | max|a-b| %.6g (%zu of %zu differ: %zu in the wave's low 32 dims, %zu in the high, scale %.3g)\n",
++                (long long) ctx, (long long) cap, (long long) nq, ok_a ? "ok" : "REFUSED", ms_a, ok_b ? "ok" : "REFUSED", ms_b,
++                diff, ndiff, va_.size(), ndiff_lo, ndiff_hi, scale);
++    return (ok_a && ok_b && diff == 0.0) ? 0 : 1;
++}
++
+ int main(int argc, char** argv) {
++    if (argc > 1 && !std::strcmp(argv[1], "--q4-parity")) {
++        const int64_t ctx = argc > 2 ? std::atoll(argv[2]) : 32768;
++        const int64_t nq = argc > 3 ? std::atoll(argv[3]) : 512;
++        return q4_parity(ctx, nq);
++    }
+     const int64_t ctx = argc > 1 ? std::atoll(argv[1]) : 32768;
+     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
+     const int reps = argc > 3 ? std::atoi(argv[3]) : 10;
+     run(1, ctx, nq, reps);
+     run(2, ctx, nq, reps);
+     run(0, ctx, nq, reps);
+     return 0;
+ }
