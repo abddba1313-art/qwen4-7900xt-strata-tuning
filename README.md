@@ -248,6 +248,21 @@ hipBLASLt 的解码形状全命中（13,710 次 launch、0 fallback）。验证�
    已排除：rdna_gr 补丁、#7835、STRATA_EXP_MODE=8、STRATA_HIP_WMMA=0、去 cvec、v0.2.27/28/29 的 exp_mode/expdec 判据（逐行相同）。
    下一步探针：逐步 logits dump + hc read trace 对比。**验收门红 = 不上线**，生产 exe 保持 `a075ad75`。
 
+## 14. 解码路径根因：闭环到工具链层（2026-12-09 深夜）
+
+用 `STRATA_LOGITS_DUMP`（记录 = 24 B 头 + T×n_vocab 个 f32，**必须按头解析**）对比生产 exe 与自建树：
+
+- 第一个解码步 logits maxdiff **5.195**（量级 6.66）；生产 exe 连跑两次差 **0**（确定性，排除噪声）。
+- 关 `STRATA_RDNA_Q6K` → **0.3604**：主犯是 Q6_K 头 GEMV（`rdna_mmvq.cu`，wave32/DPP 密集）；其余开关残差 ≥0.32，无单开关清零。
+- `-O2` 整树重编与 `-O3` 逐位同（5.195）→ 与优化级无关；`-O0` 汇编直接失败：
+  `Invalid dpp_ctrl value: wavefront shifts are not supported on GFX10+` → 该 clang 对 gfx11 的 wave 操作 lowering 脆弱。
+- 源码同一性：`rdna_mmvq.cu` 基线 == v0.2.28；v0.2.29 增量仅 Strix Halo / RDNA23；exp_mode/expdec/hip_exp8_auto_enabled 四版逐行同。
+- 几何（GGUF meta vs 编译常量）逐项一致。
+
+结论：差异变量 = **编译器**。生产 0.1.73 用 TheRock `therock-dist-windows-gfx110X-all-10.2.0a20261022`（clang 24）编；
+本仓库的自建树用 ROCm 7.2 / clang 21 + VS2026（一个已知"不被支持"的组合）。prefill 的 WMMA 路径不受影响，decode 的 DPP/shuffle 核受影响。
+**最后一步对照重编需要该 TheRock 工具链**（原 tarball 已删、URL 未入档、nightlies/S3/PyPI 探测均 404）；拿到后重编 → 验收门绿 → 才上线。
+
 ## 10. 许可与来源
 
 - 本仓库文档、脚本、补丁：MIT。
