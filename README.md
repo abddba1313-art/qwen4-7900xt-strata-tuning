@@ -231,6 +231,23 @@ hipBLASLt 的解码形状全命中（13,710 次 launch、0 fallback）。验证�
 - gguf 侧补 `attn_qkv_gate` 拆分：本 pack 的 `index.txt` 里 qkv 与 gate 本来就已拆好，加了无变化。
 - 逐项单独编译验证、全部不是端到端退化原因的：`0001` prefill taps、`0003` q4opt 回移植、alesha DFlash2 四文件、jordan `rdna_gr` 几何补丁。
 
+## 13. 四件流程改进（2026-12-09 晚，全部落地并跑过）
+
+1. **部署验收门 `bench/accept_gate.py`**：候选 exe 必须同时过两关才允许谈速度/上线——
+   (a) 真实聊天 prompt（pack 自带 chat template，用**现役 control 面**的 ChatTemplate 渲染，含 `{% generation %}` no-op 扩展）
+   的贪心续写连贯性（无 ≥8 连同 token、无重复三元组 ×4、非空白/标点/数字主导）；
+   (b) 与参照 exe 在 temp 0 下**前 32 个生成 token 逐位相同**。
+   实测：生产 vs 生产 = PASS；生产 vs 自建树 = FAIL（第 2 个 token 分叉）。合成 ids 不再作为验收依据。
+2. **核级对拍的负 scale 压力臂**（`patches/0013` 更新）：k8v4 的 V 池按引擎真实写法生成（fwht256 旋转 + ggml q4_0，d=max/−8），
+   并打印负 scale 块占比（随机池天然 ~50%）；`QA_NEG=1` 把全部块 scale 翻负做全负压力臂。两臂均 PASS（3.50× / 3.25×）。
+3. **必修项清单 `bench/patch_audit.py`**：宣布"某棵树跑不了 Qwen4"之前先跑它。6 项必修（#7835、PLE 行数×2、IQ2 down、
+   q4_0 符号、k8v4 对拍臂）+ 3 项可选（rdna_gr 几何、DFlash2 参数化、gguf 融合拆分）。
+   实测：自建树 6/6 在；公开 v0.2.25 树 6/6 缺。
+4. **根因追到"解码路径"为止，未闭环，故不上线**：`STRATA_LOGITS_DUMP` 对比证明**prefill 与第一个 verify 窗口的 logits
+   两 exe 几乎逐位相同**（max|diff| 5.2，量级 8.6e11），但提交 token 从第 2 个起分叉 → 差异在解码/提交路径而非 prefill。
+   已排除：rdna_gr 补丁、#7835、STRATA_EXP_MODE=8、STRATA_HIP_WMMA=0、去 cvec、v0.2.27/28/29 的 exp_mode/expdec 判据（逐行相同）。
+   下一步探针：逐步 logits dump + hc read trace 对比。**验收门红 = 不上线**，生产 exe 保持 `a075ad75`。
+
 ## 10. 许可与来源
 
 - 本仓库文档、脚本、补丁：MIT。
