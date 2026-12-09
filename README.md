@@ -263,6 +263,26 @@ hipBLASLt 的解码形状全命中（13,710 次 launch、0 fallback）。验证�
 本仓库的自建树用 ROCm 7.2 / clang 21 + VS2026（一个已知"不被支持"的组合）。prefill 的 WMMA 路径不受影响，decode 的 DPP/shuffle 核受影响。
 **最后一步对照重编需要该 TheRock 工具链**（原 tarball 已删、URL 未入档、nightlies/S3/PyPI 探测均 404）；拿到后重编 → 验收门绿 → 才上线。
 
+## 15. 闭环：找回生产工具链并重编上线（2026-12-09 夜）
+
+第 14 节的工具链假设已证实：**同一棵源码树，clang 21 编验收门 FAIL、clang 24 编验收门 PASS**。
+
+镜像（已验证可下）：`https://nightly.repo.amd.com/rocm/whl-next/<包名>/`（curl 需 `-L`），四个 wheel 同取 `10.2.0a20261022`：
+`rocm-sdk-devel`（268 MB）、`rocm-sdk-core`（830 MB）、`rocm-sdk-device-gfx1100`（214 MB）、`rocm-sdk-libraries`（125 MB，hipblas/rocblas/tensilelite 的 dll 只在这个包里）。
+解包后拼统一树：`bin`/`include` 用 junction，`lib` 合并拷贝（`*.lib` + `*.dll.a`），并把 core 的 `include` 覆盖合并进 devel 的（devel 缺 `hip/hip_runtime.h`）。
+构建见 `tools/build-pr7774-tr24.bat`（clang-cl 会被 cmake 3.31 的 VS18 MSVC 版本检测卡住；用 clang/clang++ + `SIMULATE_ID=MSVC` + `-Xclang -fno-cuda-host-device-constexpr`）。
+
+实测（47K，DFlash2，同会话对照）：
+
+| 臂 | prefill | decode 256 | 草稿接受 |
+|---|---:|---:|---:|
+| 生产 exe | 3,573.8 | 253.0 | 74.9% |
+| tr24 + `STRATA_HIP_WMMA=0` | 3,805.6 | 258.8 | 74.9% |
+| tr24 + `STRATA_HIP_WMMA=1`（q4_0-V 补丁开） | 4,322.0 | 211.1 | 53.9% |
+
+**q4_0-V 注意力补丁改的是 prefill 隐藏态的 fp 舍入，而 DFlash2/MTP 草稿正是吃这些隐藏态** → 接受率 74.9%→53.9%，decode 净亏 17%。
+所以补丁保留为可选（`=1`），默认关；tr24 以 `WMMA=0` 上线（47K +6.5%、503K −4.9%，长文为主者可回滚生产 exe）。
+
 ## 10. 许可与来源
 
 - 本仓库文档、脚本、补丁：MIT。
