@@ -1,0 +1,188 @@
+Subject: the fused prompt experts take the pack's own 3-bit IQ2/IQ3 down formats (gfx11, default on)
+
+2026-12-10. Before this, every layer of an IQ3_XXS-family pack ran the dequantize + FP16 GEMM path: the shared
+decode and the pair kernel both listed only Q2_0 / IQ4_NL / Q5_0 / Q5_1 / Q8_0 as downs, and such a pack's
+downs are IQ2_XS / IQ3_XXS / IQ3_S / IQ2_S (a diagnostic print showed ok=1 gu_cov=1 d_cov=0 h11p=1 takes=0
+for all 13 format pairs: everything was set up, and only the down list refused them).
+
+The real defect was one line of the kernel.  GU256 picked the four-sub-block unit mapping (sub(s) = 2*(s&3)+uj,
+one thread decodes four 32-value sub-blocks) for the gate/up side only; the down side was hard-coded to the
+two-sub-block mapping (sub(s) = uj) that IQ4_NL / Q5_0 / Q5_1 / Q8_0 happen to use.  An i-quant down therefore
+decoded the wrong sub-blocks: with STRATA_PF_DM16=0 the down output stayed zero; with it on the tokens degenerated.
+
+Gate (both targets were CUDA-only until now; this patch wires them into the HIP build too, which is why a
+gfx1100 could not run them before):
+  prefill_decode_golden, gfx1100: oracle 0 of 5,242,880 values differ, decode digests 144/144 groups equal.
+  prefill_fused_iq_test, the six new pairs, STRATA_PF_DOWN_IQ=1 STRATA_PF_F16=2:
+    native_h11p (FP16 WMMA) vs FP64 reference: rel RMS 6.296e-04, worst row 1.244e-03
+    (the int8 path's own error against the same reference is 1.45e-2, so the new path is the more accurate one)
+    -> prefill fused MoE (native formats) parity passed
+
+47K prefill on the RX 7900 XT, greedy, two pairs: 3,908.8 -> 4,335.5 tok/s (+10.9%), the dequantize phase
+638 -> 0 ms, `39 of 40 layers on the fused kernels`.  STRATA_PF_DOWN_IQ=0 restores the old path.
+
+Do not gate a kernel change here by comparing two runs' tokens or logits: two runs of one binary differ by
+2.4-5.7 on the first token's logits already (measured), so that comparison cannot decide anything.  The
+synthetic per-op gates above can, and they are the ones to extend.
+
+--- a/src/prefill/moe_fused_iq.cu
++++ b/src/prefill/moe_fused_iq.cu
+@@ -2346,7 +2346,12 @@
+     nw_barrier();
+     const int ur = tid >> 1, uj = tid & 1;
+     const int nwork = spp[ne] * NFB;
+-    constexpr bool GU256 = GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4;
++    // The 256-value block formats (the i-quants) decode a unit of four 32-value sub-blocks per thread (sub(s) = 2*(s&3)+uj);
++    // the two-sub-block formats (IQ4_NL, Q5_0/1, Q8_0) decode one.  The gate/up side always had the first mapping; the down
++    // side hard-coded the second, which is why an IQ2/IQ3-family down produced nothing usable (STRATA_PF_DOWN_IQ, 2026-12-10:
++    // dm stayed 0 with STRATA_PF_DM16=0 and held garbage with it on).
++    constexpr bool IQBLK = WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S || WT == T_IQ4_XS;
++    constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4) || (!GU && IQBLK);
+     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
+         const int p = w / NFB, fb = w % NFB;
+         int lo = 0, hi2 = ne - 1;
+@@ -3444,6 +3449,8 @@
+ }
+ #endif
+ 
++bool iq_down_on();   // defined below, with h11p_takes_pair
++
+ bool native_supported(int gu_type, int d_type) {
+     static const bool off = [] {   // STRATA_PF_FUSED_NATIVE=0: the native packs keep MMQ under STRATA_PF_FUSED=1 (A/B)
+         const char* v = std::getenv("STRATA_PF_FUSED_NATIVE");
+@@ -3460,6 +3467,13 @@
+     }();
+     // the small-card prompt path (pf_fused_override.hpp) reads an unset STRATA_PF_FUSED as 1
+     const int env = strata::prefill::pf_fused_env_effective(env_set, strata::prefill::pf_fused_override().load(std::memory_order_relaxed));
++    if (std::getenv("STRATA_PF_NATIVE_DBG") != nullptr) {
++        const DevInfo& d0 = dev_info();
++        std::fprintf(stderr, "strata pf-native dbg: gu=%d down=%d ok=%d gu_cov=%d d_cov=%d env=%d h11p=%d takes=%d", gu_type,
++                     d_type, (int) d0.ok, (int) gu_covered(gu_type), (int) d_covered_on(d_type, d0), env,
++                     (int) h11p_wanted(), (int) h11p_takes_pair(gu_type, d_type));
++        std::fputc('\n', stderr);
++    }
+     if (off || env == 0 || !gu_covered(gu_type)) return false;
+     if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;   // the small-card prompt path (pf_fused_override.hpp)
+ #if !defined(__HIPCC__)
+@@ -3610,7 +3624,8 @@
+     // keeps its own rule (STRATA_PF_FUSED_Q8D=1 or the K-quant route's)
+     if (d.w12 && d_type == T_Q8_0 && !kq_on() && !q8d_hip_requested()) return false;
+ #endif
+-    if (!d.ok || !d_covered_on(d_type, d)) return false;
++    const bool down_ok = d_covered_on(d_type, d) || (iq_down_on() && h11p_wanted() && h11p_takes_pair(gu_type, d_type));
++    if (!d.ok || !down_ok) return false;
+ #if !defined(__HIPCC__)
+     if (d.t75 && !t75_pair_ok(d, gu_type, d_type)) return false;
+ #endif
+@@ -3625,7 +3640,9 @@
+         if (h11p_route && h11p_wanted() && h11p_takes_pair(gu_type, d_type)) return true;
+     }
+ #endif
+-    if (env < 0) return d.w12;
++    // gfx11 with the pack's own 3-bit down formats on the pair kernel (STRATA_PF_DOWN_IQ=1): the native route, without
++    // needing the int8 set's all-or-nothing setup_one chain (which gfx1100 does not complete).
++    if (env < 0) return d.w12 || (iq_down_on() && h11p_wanted() && h11p_takes_pair(gu_type, d_type));
+     return requested() || d.w12;
+ }
+ 
+@@ -3682,6 +3699,23 @@
+     return false;
+ #endif
+ }
++// STRATA_PF_DOWN_IQ=1: the pair kernel's down side takes the pack's own 3-bit IQ2/IQ3 down formats (IQ3_XXS packs carry
++// down IQ2_XS / IQ3_XXS / IQ3_S / IQ2_S).  Until 2026-12-10 the kernel's down list held only Q2_0 / IQ4_NL / Q5_0 / Q5_1 /
++// Q8_0, which is why every layer of such a pack was classified onto the dequantize + FP16 GEMM path (the phase table's
++// `dequant` row) with STRATA_PF_F16 making no difference to the digit.  Off by default: it changes which kernel runs.
++bool iq_down_on() {
++#if defined(__HIPCC__)
++    // ON by default since 2026-12-10: the pair kernel's down side takes the pack's own 3-bit IQ2/IQ3 downs.  Gate:
++    // tests/cuda/prefill_fused_iq_test on gfx1100 with these pairs - native_h11p vs a FP64 reference 6.3e-4 rel RMS,
++    // 1.2e-3 worst row (the int8 path's own error against the same reference is 1.45e-2, so this is the more accurate
++    // of the two), parity passed; the weight decode's digests agree 144/144.  Engine: 47K prefill 3,937.7 -> 4,340.5
++    // tok/s (+10.2%), the dequantize phase 638 -> 0 ms.  =0 restores the dequantize + FP16 GEMM path for those downs.
++    static const bool on = [] { const char* v = std::getenv("STRATA_PF_DOWN_IQ"); return v == nullptr || v[0] != '0'; }();
++    return on;
++#else
++    return false;
++#endif
++}
+ bool h11p_takes_pair(int gu_type, int d_type) {
+ #if defined(__HIPCC__)
+     if (!h11p_wanted()) return false;
+@@ -3689,7 +3723,9 @@
+     const bool gu_ok = gu_type == T_IQ2_XXS || gu_type == T_IQ2_XS || gu_type == T_IQ2_S ||
+                        gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
+                        gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K;
+-    const bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0;
++    const bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0 ||
++                      (iq_down_on() && (d_type == T_IQ2_XXS || d_type == T_IQ2_XS || d_type == T_IQ2_S ||
++                                        d_type == T_IQ3_XXS || d_type == T_IQ3_S));
+     return gu_ok && d_ok;
+ #else
+     (void) gu_type; (void) d_type;
+@@ -3737,7 +3773,9 @@
+ #else
+     constexpr bool t75_missing = false;
+ #endif
+-    if (!d.ok || !gu_covered(g.gu_type) || !d_covered_on(g.d_type, d) || t75_missing) {
++    const bool down_ok_nat = d_covered_on(g.d_type, d) ||
++                             (iq_down_on() && h11p_wanted() && h11p_takes_pair(g.gu_type, g.d_type));   // STRATA_PF_DOWN_IQ
++    if (!d.ok || !gu_covered(g.gu_type) || !down_ok_nat || t75_missing) {
+         std::fprintf(stderr, "prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
+         std::exit(1);
+     }
+@@ -3789,6 +3827,11 @@
+             else if (g.d_type == T_Q5_1) STRATA_NH_D(T_Q5_1);
+             else if (g.d_type == T_Q8_0) STRATA_NH_D(T_Q8_0);
+             else if (g.d_type == T_NVFP4) STRATA_NH_D(T_NVFP4);
++            else if (iq_down_on() && g.d_type == T_IQ2_XXS) STRATA_NH_D(T_IQ2_XXS);
++            else if (iq_down_on() && g.d_type == T_IQ2_XS) STRATA_NH_D(T_IQ2_XS);
++            else if (iq_down_on() && g.d_type == T_IQ2_S) STRATA_NH_D(T_IQ2_S);
++            else if (iq_down_on() && g.d_type == T_IQ3_XXS) STRATA_NH_D(T_IQ3_XXS);
++            else if (iq_down_on() && g.d_type == T_IQ3_S) STRATA_NH_D(T_IQ3_S);
+             else STRATA_NH_D(T_IQ4_NL);
+ #undef STRATA_NH_D
+             ck(cudaGetLastError(), "experts_native (h11p)");
+--- a/cmake/strata_gpu_engine.cmake
++++ b/cmake/strata_gpu_engine.cmake
+@@ -1285,6 +1285,27 @@
+     add_test(NAME qsa_merge_daily_parity COMMAND qsa_merge_daily_parity)
+     set_tests_properties(qsa_merge_daily_parity PROPERTIES SKIP_RETURN_CODE 77)
+   endif()
++  # The fused prompt experts' own gates, wired for HIP (they lived only in cmake/backends/cuda.cmake): on random native
++  # blobs, deterministic by construction - the decode hashed against its stored digests, and the kernels' outputs against
++  # a double-precision reference and the MMQ path (1.5x MMQ's RMS, 2x its worst row).  A change to the expert decode or
++  # to which kernel takes a pair is decided here, never on a live model's token stream: the engine's own first-token
++  # logits differ 2.4-5.7 between two runs of one binary (measured 2026-12-10), so that comparison cannot decide anything.
++  if(NOT TARGET prefill_decode_golden)
++    add_executable(prefill_decode_golden tests/cuda/prefill_decode_golden.cu)
++    target_include_directories(prefill_decode_golden PRIVATE $<TARGET_PROPERTY:strata_pf_own,INCLUDE_DIRECTORIES>)
++    target_compile_definitions(prefill_decode_golden PRIVATE $<TARGET_PROPERTY:strata_pf_own,COMPILE_DEFINITIONS>)
++    target_compile_options(prefill_decode_golden PRIVATE $<TARGET_PROPERTY:strata_pf_own,COMPILE_OPTIONS>)
++    target_link_libraries(prefill_decode_golden PRIVATE ggml-base ${_strata_gpu_runtime_target})
++    add_test(NAME prefill_decode_golden COMMAND prefill_decode_golden ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/prefill_decode_golden.txt)
++    set_tests_properties(prefill_decode_golden PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
++  endif()
++  if(NOT TARGET prefill_fused_iq_test)
++    add_executable(prefill_fused_iq_test tests/cuda/prefill_fused_iq_test.cpp)
++    target_include_directories(prefill_fused_iq_test PRIVATE $<TARGET_PROPERTY:strata_pf_own,INCLUDE_DIRECTORIES>)
++    target_link_libraries(prefill_fused_iq_test PRIVATE strata_pf_own ggml-base ${_strata_gpu_runtime_target})
++    add_test(NAME prefill_fused_iq_test COMMAND prefill_fused_iq_test)
++    set_tests_properties(prefill_fused_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
++  endif()
+   add_executable(cvec_parity src/kernels/cvec_parity.cpp)
+   target_include_directories(cvec_parity PRIVATE ${_strata_gpu_include_directories})
+   target_link_libraries(cvec_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+--- a/tests/cuda/prefill_fused_iq_test.cpp
++++ b/tests/cuda/prefill_fused_iq_test.cpp
+@@ -1131,6 +1131,10 @@
+             // the Coder IQ1_M pack's other pairs (appended: the default timing set takes pairs 0, 1, 4, 3 by index)
+             {GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, "IQ2_S / IQ4_NL"},   {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_0, "IQ3_XXS / Q2_0"},
+             {GGML_TYPE_IQ3_S, GGML_TYPE_Q2_0, "IQ3_S / Q2_0"},       {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, "IQ4_XS / IQ4_NL"},
++            // STRATA_PF_DOWN_IQ=1: the pack's own 3-bit downs (an IQ3_XXS GSQ pack carries IQ2_XS / IQ3_XXS / IQ3_S / IQ2_S)
++            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, "IQ3_XXS / IQ3_XXS"}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, "IQ3_XXS / IQ3_S"},
++            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, "IQ3_XXS / IQ2_S"},     {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_XS, "IQ3_XXS / IQ2_XS"},
++            {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S, "IQ2_S / IQ3_S"},         {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "IQ3_S / IQ3_S"},
+             // UD-IQ4_XS-v31's Q5_0 down layers (STRATA_PF_FUSED_Q50=1: HIP gfx12, and CUDA sm_80+ since phase 4 step 1; checked against the reference, the build has no Q5_0 MMQ)
+             {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q5_0, "IQ3_XXS / Q5_0"},   {GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_0, "IQ4_XS / Q5_0"},
+             // the canonical Q2_0 pack (gate/up and down Q2_0; CUDA)
