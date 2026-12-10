@@ -385,6 +385,54 @@ i-quant 的 down 因此解错了子块：`STRATA_PF_DM16=0` 时 down 输出全 0
 这个比较天生不可判定。要么走上面这种“合成输入 + FP64/ggml oracle + 明确容差”的算子级门，
 要么走有现成 parity bench 的核级逐位（如 `qsa_merge_daily_parity`，1168 例 memcmp）。
 
+## 20. 把同一批内核收益搬到另一个模型几何（Swift，512 专家）：重编 `flash_next` +10~11%（2026-12-10）
+
+本仓库的所有内核补丁都编在 **`-DSTRATA_GEOMETRY=q4_lite`** 里，那是 Qwen4-35B 的形状
+（`geometries/q4_lite.hpp`：n_expert 256 / 40 层 / hidden 2048 / ff 512）。另一个 pack
+（Swift-Qwen3.8-Flash-Next，`native_experts` v3/v4，**n_expert 512**、48 层）喂给这个 exe 会直接拒绝：
+
+```
+strata generate: native_experts.txt: layer 0 blob is 1868800 B but its formats make 1196032
+```
+
+换几何重编即可，同一份源码、只去掉那一个 `-D`（引擎默认 `flash_next`）：`build/build-pr7774-tr24-fn.bat`。
+
+### 算子级门（都过）
+
+| 门 | 结果 |
+|---|---|
+| `prefill_decode_golden` 跨几何逐位 | q4_lite 版 `--write` 与 flash_next 版 `--write` 的文件 **6,817 B 完全相同（cmp 无差）**；flash_next 拿 q4_lite 的 golden 校验：`oracle (ggml to_float): 0 of 5242880 values differ`、`decode digests: 144 of 144 groups equal` |
+| `prefill_fused_iq_test` | 两个 pack 实际用的格式对全过：`IQ2_XS / IQ4_NL` rel RMS 4.03e-05（worst 1.05e-03）、`IQ3_XXS / IQ4_NL` rel RMS 4.97e-05（worst 8.81e-04）。该门 exit=1 仅因 `IQ3_XXS / IQ3_XXS`（down=IQ3_XXS）不在覆盖表里，三个 pack 都没用到 |
+
+### 实测（47K ids，同机同 pack，greedy）
+
+| 模型 | 老 exe（0.1.70 批处理版） | flash_next 重编版 | 差 | decode |
+|---|---:|---:|---:|---:|
+| Swift iq3_xxs | 2,385.2 tok/s | **2,657.4 tok/s** | **+11.4%** | 59.5 → 59.2 |
+| Swift iq3_s | 2,045.0 tok/s | **2,261.1 tok/s** | **+10.6%** | 55.6 → 55.5 |
+
+与 qwen4 上那次 IQ-down 融合核的 +10.9% 同量级——同一来源（IQ down 走融合 FP16 张量核 + V 预取）。
+
+### 部署的自包含目录（一个坑）
+
+新 exe 单独放一个目录不够：rocBLAS 初始化会找 `<exe目录>ocblas\library\TensileLibrary.dat`，
+缺了直接 `rc=0xC0000409` 退出。所以：
+
+```
+D:\Strata\engine-swift-0.1.73-flashnext  strata.exe                       <- build-tr24-fn 的产物
+  *.dll                            <- 生产 0.1.73 的全套运行时（amdhip64_7, hipblaslt-100202, libhipblaslt ...）
+  rocm\ rocblas\ hipblaslt\ tuning\   <- 到生产目录的 junction
+```
+
+回滚：配置里的 `exe` 字段改回 `D:\Strata\engine-patched-0.1.70-batch\strata.exe`。
+
+### 不能照搬到另一个模型的开关（实测）
+
+`STRATA_HIP_WMMA=0` → Swift prefill **−20%**（2,772 → 2,218，qwen4 上它是对的，Swift 上不是）；
+`STRATA_SPEC_COST=1` → decode 69.5 vs 71.4（无收益）；
+`STRATA_ROUTE_WIN=1` → −4%；`--spec 6` → 67.1、`--spec 3` → 64.0（spec 4 最好）；
+`--ple-row-cache 8388608` → 无变化。Swift 上真正有效的只有：**换 exe(+11%) + `--prefill 32768`(+33.8% vs 6144)**。
+
 ## 10. 许可与来源
 
 - 本仓库文档、脚本、补丁：MIT。
