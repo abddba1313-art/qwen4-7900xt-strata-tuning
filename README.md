@@ -1,619 +1,1264 @@
 # Qwen4-35B-A3B 在 RX 7900 XT（gfx1100）上的 Strata 提速配方
 
+
+
 > **Strata 0.1.73 on AMD RX 7900 XT (gfx1100, Windows HIP)** — **4,700 tok/s @ 47K prefill**（`--kv int8`，generate 口径）、**157 tok/s decode**（47K 合成 prompt）/ **178.9 tok/s**（真实 prompt，MTP spec 4）；fused FP16 tensor-core experts for IQ3_XXS/IQ3_S/IQ2_XXS/IQ2_XS；hipBLASLt tuning table；operator-level golden tests。已含 2026-12-11 的 KV/编译器轮。
+
+
 
 本机实测（Windows 11 + ROCm 10.2 wheel + Strata 0.1.73 q4_lite / PR #7774 树）：
 
+
+
 ## 按长度分档的现役数字（本机 2026-12-11，`--kv int8` + DOWN_IQ + MTP spec 4 + clang 24）
 
+
+
 | prompt 长度 | prefill | decode（MTP spec 4） | 口径 |
+
 |---|---:|---:|---|
+
 | 16K | 4,733 tok/s | 175.7 tok/s | generate，4 轮 |
+
 | 47K | **4,670–4,708 tok/s** | 157.2 tok/s（合成）/ 178.9（真实） | generate，多轮 |
+
 | 503K | 3,839 tok/s | 145.4 tok/s | generate，2 轮 |
+
 | 5K / 24K / 115K | 见下表旧值 | — | 未用 int8 KV 重测 |
 
+
+
 > **2026-12-11 起口径变了**：`--kv k8v4` 已换 `--kv int8`（prefill +5.4%、decode 持平、KLD 0.0203→0.00135 好 15 倍），
+
 > `STRATA_PF_DOWN_IQ` 默认开（+10.2%，KLD 0.0011），编译器固定 clang 24（clang 21 慢 27.3%）。
+
 > 下表是 **k8v4 时代的旧值**，只作历史对照，不要再引用成"现役"：
 
+
+
 | prompt 长度 | prefill（k8v4，旧） | decode（旧） |
+
 |---|---:|---:|
+
 | 5K | 4,126 tok/s | 195.0 tok/s |
+
 | 24K | 4,272 tok/s | 179.0 tok/s |
+
 | 47K | 4,334 tok/s | 180.0 tok/s |
+
 | 115K | 4,173 tok/s | 165.0 tok/s |
+
 | 503K | 3,546 tok/s | 133.9 tok/s |
+
+
 
 > 47K 与 503K 的差异来自 KV 编码（k8v4 的 V 侧要 Hadamard 旋转 + q4_0 解包，int8 是码 + 每 64 值一个 fp16 scale，解包更便宜）。
 
 
+
+
+
 五个真正有效的改动，按收益排序（第 0 条是 2026-12-11 新增，本轮最大的一块）：
 
+
+
 0. **IQ2/IQ3 的 down 接进融合核（`STRATA_PF_DOWN_IQ`，默认开）**：本 GSQ-RCO pack 的 down 是 IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S，
+
    原先不在 `h11p_takes_pair` 名单里，整层掉到「反量化 + FP16 GEMM」；放路后 dequant 相 638 → 0 ms，
+
    **47K prefill +10.2%**，teacher-forced KLD mean 0.001119（比已上线的 int8 KV 还低）、top-1 8/8。
+
    根因是一行子块映射（`GU256`），详见 [docs](#文档)。
 
 
+
+
+
 1. **prompt 注意力走 WMMA（`patches/0004`，本版新增）**：现役 `--kv k8v4` 被快速核的守卫拒掉，回退 FP32 逐 cell 内核；
+
    给它加上 q4_0 V 支持后 qsa attention 3,400 → 1,502 ms，**47K prefill +24%**，decode 不变。[→ 11](#11-prompt-注意力的-q4_0-v)
+
 2. **hipBLASLt 调优表补 Qwen4 形状**：47K prefill +30.6%，decode +5.7%。[→ 1](#1-hipblaslt-表)
+
 3. **DFlash2 草稿器移植**：46.9K decode +22.5%（151.4 → 185.5）。[→ 2](#2-dflash2)
+
 4. **prefill 块输入 taps 修正**（`patches/0001`）：`--draft-tap block-input` 时 prompt 侧 taps 语义与 pack 对齐。[→ 3](#3-prefill-块输入-taps)
 
+
+
 > **更正（2026-12-11）**：早前记的「DFlash2 在自编 PR #7774 树上接受率 0」在现役生产树上**不复现** ——
+
 > 实测 code 档接受 24.2% / 38.9% / 57.9%（短中文 / 混合 / 代码），速度 139.8 / 185.5 / 236.8 tok/s。
+
 > 真正的分工是**按内容类型**：代码类用 DFlash2（+32% vs MTP），叙述类用 MTP（DFlash2 在那类内容上只有 28–30%，
+
 > 比 MTP 慢 8%）。详见 [docs/2026-12-11-drafter-selection.md](docs/2026-12-11-drafter-selection.md)。
+
+
 
 无效方向也全部记录在[第 9 节](#9-实测无效的方向别浪费时间)，包括 4070 仓库 512K 补丁、`--lookup-chain`、分层连读、Q8 草稿、降温采样。
 
+
+
 > **2026-12-09 补充（务必先读第 12 节）**：本页顶部的数字都来自现役生产 exe（`0.1.73`，12-07 构建）。
+
 > 照下面步骤**自己从公开 PR #7774 重编**时，缺三个必需修正（#7835 / PLE 行数 / IQ2 down），
+
 > 且 q4_0-V 注意力补丁有一个"scale 可为负"的 bug；补齐后核级通过（k8v4 3.34×），但端到端仍不能与生产 exe 对齐。
+
 > 细节与证据见[第 12 节](#12-自建-pr-7774-树的必修项2026-12-09)。
+
+
 
 ## 环境
 
+
+
 | 项 | 值 |
+
 |---|---|
+
 | GPU | RX 7900 XT 20 GB（gfx1100，WDDM） |
+
 | CPU / RAM | Ryzen 9 7945HX / 64 GB DDR5-5600 |
+
 | 系统 | Windows 11 Pro 26300 |
+
 | 引擎 | Strata 0.1.73 `q4_lite`（qwen4exp，PR #7774 树，commit 18d4670 基线） |
+
 | ROCm | TheRock **10.2.0a20261022**（clang 24；该版本已从 nightly 下架，本地四份 wheel 是唯一副本） |
+
 | 工具链 | 只能 clang **24**（clang 21 实测慢 27.3%）→ [工具链](#工具链2026-12-11-定案) |
+
 | 模型 | Qwen4-35B-A3B GSQ-RCO IQ3_XXS，hidden 2048，40 层 trunk + 256 专家/层（10,240 个，11.28 GiB 全驻显存） |
+
 | 草稿 | MTP 自建（`--mtp`，498 MB，`--spec 4`）；上一版为 DFlash2 q4_0-selq4（222 MB） |
+
+
 
 ## 工具链（2026-12-11 定案）
 
+
+
 | 项 | 值 |
+
 |---|---|
+
 | 编译器 | **clang 24**（`amdclang-24`，TheRock `10.2.0a20261022`）——唯一有效版本 |
+
 | 运行时 | core / devel / device-gfx1100 / libraries 四件套（合计约 1.44 GB） |
+
 | 构建脚本 | `build-pr7774-tr24.bat`（`-DSTRATA_GEOMETRY=q4_lite`、gfx1100、clang-cl 三语言统一） |
+
 | 备选（不推荐） | clang 21（ROCm 7.2）：能编能跑，但慢 27.3% 且数值更差 |
+
+
 
 三条实测结论：
 
+
+
 1. **clang 21 慢 27.3%**。同源码、同几何、同 47K ids，两轮：clang 24 = **4,705.7 / 4,710.8**，clang 21 = **3,434.9 / 3,408.3**。
+
    而且 clang 21 的 `Q6_K` 头 GEMV 的 logits 差 **5.195**（clang 24 是 0.36）——又慢又不准。
+
 2. **clang 24 是天花板**。nightly 现在只保留 `10.4.0a20261207~10`，把 wheel 解开看里面仍是 `_rocm_sdk_core/lib/llvm/bin/amdclang-24.exe`（HIP 7.18）。
+
    也就是说换 ROCm 版本不会换编译器，没有更高的可试。
+
 3. **`10.2.0a20261022` 已从 nightly 下架**（页面上搜不到了）。本地那四份 wheel 是现存唯一副本，删了就得等上游重新发，或者退回慢 27% 的 clang 21。
+
+
 
 当前可下载的版本（实测全部 200）：
 
+
+
 ```bash
+
 BASE=https://nightly.repo.amd.com/rocm/whl-next
+
 V=10.4.0a20261210
+
 curl -L -O $BASE/rocm-sdk-core/rocm_sdk_core-$V-py3-none-win_amd64.whl                      # 872 MB，含 clang
+
 curl -L -O $BASE/rocm-sdk-devel/rocm_sdk_devel-$V-py3-none-win_amd64.whl                    # 250 MB，cmake + hip 头/导入库
+
 curl -L -O $BASE/rocm-sdk-device-gfx1100/rocm_sdk_device_gfx1100-$V-py3-none-win_amd64.whl  # 232 MB，gfx1100 bitcode
+
 curl -L -O $BASE/rocm-sdk-libraries/rocm_sdk_libraries-$V-py3-none-win_amd64.whl            # 137 MB，rocBLAS/hipBLASLt
+
 ```
+
+
 
 > 实测下载速度约 **0.9 MB/s**（872 MB 的 core 用了 16 分钟），四件套预留半小时。
 
+
+
 两个坑（都实际踩到过）：
 
+
+
 - **clang 21 编出的 exe 不能直接用 TheRock 的 DLL**：报 `rocBLAS error ... hipErrorInvalidDeviceFunction:98` 加
+
   `cublasGemmEx: cuBLAS status 6`。要建自包含目录：exe + ROCm 7.2 的 19 个 DLL + `rocblas` / `hipblaslt` 两个 junction。
+
 - **47K 的 A/B 必须带 `STRATA_HIPBLASLT_TUNING`**，漏了就是 cuBLAS status 6、那一臂直接不出数；
+
   第一次跑漏掉时只看到 clang 21 的 3,412，差点把「clang 21 慢 27%」写成错误结论。
+
+
 
 ## 1. hipBLASLt 表
 
+
+
 **问题有两层，缺一层都不生效：**
 
+
+
 1. 引擎包的 `rocm/bin/hipblaslt/library/` 只有 `gfx1100/` 子目录，缺根目录的 kernel 文件，hipBLASLt 加载 kernel 报
+
    `Kernels.so-000-gfx1100[-xnack±].hsaco file not found`，然后**静默回落** rocBLAS。
+
 2. 原表 `gfx1100-hipblaslt-100500.txt` 32 行全是 hidden 2560（Inkling-2-Mini）的形状；Qwen4 是 hidden 2048/8192，
+
    一行都没有。
+
+
 
 **修法**（只增文件，不改引擎包）：
 
+
+
 ```bash
+
 # 1) kernel 文件补到 library 根，并给 xnack 变体建别名
+
 cp library/gfx1100/* library/
+
 ln -s Kernels.so-000-gfx1100.hsaco Kernels.so-000-gfx1100-xnack+.hsaco   # Windows 用 copy
+
 ln -s Kernels.so-000-gfx1100.hsaco Kernels.so-000-gfx1100-xnack-.hsaco
+
 # 2) 换表
+
 set STRATA_HIPBLASLT_TUNING=<repo>\hipblaslt\gfx1100-hipblaslt-100500.txt
+
 ```
+
+
 
 表在本仓库 `hipblaslt/gfx1100-hipblaslt-100500.txt`，64 行（32 旧 + 32 个 Qwen4 形状：bf16 10 形状 × t=8192/16000/32000，f16 2 形状 × t=64）。
 
+
+
 **实测**（同一 47K 合成 prompt、同配置、冷启动）：
 
+
+
 | 口径 | 改前 | 改后 | 变化 |
+
 |---|---:|---:|---:|
+
 | serve 47,141 tok prefill | 2,962.2 tok/s | 3,868.9 tok/s | **+30.6%** |
+
 | R2 64 token decode | 150.6 tok/s | 159.2 tok/s | +5.7% |
+
 | 直跑 46,999 tok prefill | 2,985.6 tok/s | 3,950.8 tok/s | +32.3% |
 
+
+
 自建表的方法：`tune_hipblaslt` 目标（`patches/0002` 修了 Windows 链接和 regex 依赖），
+
 用 `STRATA_HIPBLASLT_VERBOSE=1` 跑真实 prompt 抓到 fallback 形状列表，再逐形状扫 t 桶。
+
 本机单形状 Lt vs rocBLAS 是 1.55×–19.5×（N=2048 K=2048 T=8192 样板 6.5 ms → 2.16 ms）。
+
+
 
 ## 2. DFlash2
 
+
+
 Qwen4 的 DFlash2 草稿器来自 `alesha-pro/Strata`（MIT）的参数化实现，照搬 4 个文件 + 2 个头文件：
+
 `dflash2.cpp`、`dflash2.hpp`、`kernels/dflash2.hpp`、`kernels/cuda/dflash2.cu`、`dflash2_mask.hpp`、`dflash2_attention_mode.hpp`。
+
 Qwen4 形状 N=2048、16/2 头、block 8，用 `tools/dflash2_pack.py` 打 q4_0 矩阵 + bf16 selector 的包（222 MB）。
+
+
 
 配置：
 
+
+
 ```
+
 --draft dflash2
+
 --draft-model <pack>
+
 --draft-fallback none
+
 --draft-conf 0.0
+
 --draft-tap block-input
+
 --mtp-draft-vocab <draft_vocab.bin>
+
 --spec 4
+
 ```
+
+
 
 实测（同一 46,874 tok prompt、同种子）：
 
+
+
 | 草稿 | decode 64 gen | 接受 |
+
 |---|---:|---:|
+
 | MTP 基线 | 151.4 tok/s | 32/62 (51.6%) |
+
 | **DFlash2 spec4 conf0** | **185.5 tok/s** | 40/69 (58.0%) |
+
+
 
 短 prompt 256 gen：171.1 tok/s。
 
+
+
 ## 3. prefill 块输入 taps
 
+
+
 `--draft-tap block-input` 让草稿器读“下一层的块输入”（RadixArk/SGLang 的 tap），verify 路径已经支持，
+
 但 prefill 侧只捕获“层输出”，导致 prompt 上下文里的 taps 与 pack 语义不一致。`patches/0001` 把
+
 `set_taps/reserve_taps` 的 `block_input` 参数和 layer-major 的 taps 拷贝补齐（3 个文件）。
 
+
+
 来源：`Sisyphbaous-DT-Project/qwen4-35b-a3b-strata-4070laptop` 的 `qwen4-512k-optimization.patch`（MIT），
+
 本仓库只取了这一段；该补丁其余部分在本机无效或不适用，见第 9 节。
+
+
 
 合入后实测：47K prefill 4,064.9 tok/s、511K 3,171.6 tok/s，无回退。
 
+
+
 ## 4. Q4_OPT（0.1.75 的 q4_lite 解码内核）回移：HIP 上无收益，编译关闭
 
+
+
 0.1.75 把 Qwen4 专用的解码提速（`STRATA_Q4_OPT`，来自 alesha-pro/Strata qwen4-opt）放进了一个总开关：
+
 q4_lite 形状的 bf16 GEMV 宽度特化（2048 输入、2560 之外的 4/8 次展开）、256 专家 / top-8 路由的
+
 `route_topk_logits`（只对选中的 8 个 logit 做 exp，代替 256 个），以及若干窗口融合。上游只在 CUDA 构建里打开它
+
 （cmake 里显式排除 HIP，注释是“measured on no AMD card”）。
 
+
+
 本仓库把它整段回移到 0.1.73 树，在 HIP 上做了同二进制 A/B（`STRATA_Q4_OPT=0` 只能关路由部分，GEMV 宽度是编译期的，
+
 所以另编了一版彻底关掉的）：[补丁](patches/0003-q4opt-hip-port.patch)。
+
+
 
 测法：47K prompt、温度 0、每臂生成 3×256 token，用 `STRATA_SPEC_TRACE` 记每个 verify 窗口的毫秒数（T=4），取全部窗口均值。
 
+
+
 | 版本 | 窗口数 | 窗口均值 | 相对 |
+
 |---|---:|---:|---:|
+
 | Q4_OPT 完全编译掉 | 285 | 14.151 ms | — |
+
 | Q4_OPT 在，路由走旧路径 | 284 | 14.070 ms | −0.6%（噪声内） |
+
 | Q4_OPT 全开 | 321 | 14.540 ms | **+3.3%（更慢）** |
 
+
+
 结论：GEMV 宽度特化在 RDNA3 上约等于零；`route_topk_logits` 比旧的通用路由**慢 0.47 ms/窗口**。
+
 prefill 不受影响（4,084–4,103 tok/s）。补丁保留代码但 `add_compile_definitions(STRATA_Q4_OPT=1)` 默认注释掉；
+
 想在其他卡上试，取消注释即可。
+
+
 
 ## 5. 草稿器（DFlash2）调优：只有 temp 0 下 spec 6 有 +6.5%
 
+
+
 `STRATA_DF2_PROFILE=1` 的剖面（47K prompt，41 轮）：草稿每轮 **2.952 ms**，占 14 ms 窗口的 21%；验证 + 采样约 11 ms。
+
 草稿的大头是草稿头 `native_mmvq` 0.591 ms（248,320 词表）、`gemm:kp/gp` 0.714 ms、`df2_attention` 0.306 ms。
+
+
 
 窗口扫描（同二进制，trace 里的窗口毫秒，47K，每臂 3×256 token，tok/s = 总提交 / 总窗口 ms）：
 
+
+
 | 配置 | temp 0 | temp 0.3 | temp 1.0 |
+
 |---|---:|---:|---:|
+
 | spec 4 conf 0（现役） | 180.3 / 181.5 | 179.0 | 169.1 |
+
 | spec 6 conf 0 | **194.5 / 191.4** | 157.9 | 150.5 |
+
 | spec 6 conf 0.5 | 171.4 | — | 171.8 |
+
 | spec 8 conf 0.55 | 179.3 | — | 158.8 |
+
 | spec 7 conf 0 | 158.6 | — | — |
 
+
+
 结论：temp > 0 时 spec 4 已经最优，加宽或加置信门都在 ±2% 内；**只有严格 greedy（temp 0）时 spec 6 稳定 +6.5%**。
+
 为此本仓库附了确定性档 `config/strata-qwen4-gsq-iq3xxs-512k-code.json`（spec 6、temp 0），给代码/抽取类任务用。
 
+
+
 草稿器本身没有免费午餐：DFlash2 每轮一次前向已经产出 7 个草稿（`kDrafts=7`），窗口只用 4 个是因为第 5 个起
+
 接受率掉得比验证成本快（多验一行约 1.6 ms，只多接 0.07 token）；裁草稿词表会掉接受率，不划算。
+
+
 
 ## 6. 换草稿权重：Cyber-Frost 重训版，temp 1.0 下 +4~7%
 
+
+
  HF 上按 `qwen4 dflash2` 能搜到 47 个仓库，逐个查 blob 后**不同的草稿权重只有三份**：
 
+
+
 | 权重 | 说明 |
+
 |---|---|
+
 | `RadixArk/Qwen4-35B-A3B-Dflash2` | 原版（sha256 `50dd263e…`），另有 3 个仓库是它的复制 |
+
 | `Blackfrost-AI/Cyber-Frost-35B-DFlash2` | **重训版**（sha256 `8d34d6f5…8a9b`），同架构：5 层 / 2048 / 16 头 / 2 KV / block 8 / taps 19,23,27,31,35；在 Cyber-Frost-35B（Qwen4-35B-A3B 的微调）的 55.06M token 轨迹上训练 |
+
 | `shinmegamiboson/…-drafter` | 51 MB NVFP4 的 EAGLE 结构，本引擎不支持 |
+
+
 
 （`petterice/…-strata-dflash2-kit` 里的 pack 和本机现用 pack sha256 完全相同，不是新版。）
 
+
+
 打包：`python tools/dflash2_pack.py model.safetensors config.json out.pack --q4_0 --q4_0-selector` → 222.7 MB、81 张量。
+
+
 
 实测（47K，同配置，每档 3×256 token，trace 窗口口径）：
 
+
+
 | 场景 | stock 草稿 | Cyber-Frost 草稿 | 变化 |
+
 |---|---:|---:|---:|
+
 | 散文 temp 1.0 | 165.4 / 169.1 tok/s（接受 1.38 / 1.41） | 172.5 / 181.3（1.43 / 1.57） | +4.3% / +7.2% |
+
 | 代码 temp 1.0 | 191.0（1.67） | 203.1（1.87） | +6.3% |
+
 | 散文 temp 0 | 180.3 / 181.5 | 183.3 | 噪声内 |
+
 | CF + spec 6 | — | 散文 157.4，代码 209.0 | 主配置保持 spec 4 |
+
 | CF + spec 5 | — | 散文 173.1（噪声内），代码 183.6（−9.6%） | 仍不如 spec 4 |
 
+
+
 结论：草稿器唯一实测有效的改动是换这份权重，约 +5%（代码类 +6%）。本仓库两份配置已指向它（`*.bak-pre-cf` 可回滚）；
+
 权重本身 222 MB 不入库，按上面的来源和 SHA 自行转换。
+
+
 
 ## 7. 复现
 
+
+
 1. 取 Strata `18d4670` + PR #7774（q4_lite / qwen4exp）源码树，应用 `patches/0001`、`patches/0002`。
+
 2. Windows HIP 构建：`run-build.bat`（STRATA_HIP_ARCHS=gfx1100，STRATA_GEOMETRY=q4_lite）。
+
    坑：ninja 链接阶段要 `mt.exe` 在 PATH（`Windows Kits\10\bin\10.0.26100.0\x64`）；tuner 目标需要 `patches/0002` 的链接库和去 regex 改动。
+
 3. 配置模板见 `config/strata-qwen4-gsq-iq3xxs-512k-uncensored.json`，把 `G:\models\...`、`D:\Strata\...` 换成自己的路径。
+
 4. 测速脚本见 `bench/`（`ab_0228.py` 引擎 A/B，`ab_512kport.py` 补丁/lookup 臂，`temp_ab.py` 温度臂）。
+
    速度取引擎日志 `strata serve: prompt N tokens = ... read in ... tok/s, M generated ... tok/s`。
+
+
 
 注意：`--expert-profile` 在升级引擎后要确认指向 learned 表；`expert_profile_save` 在测试时指向临时文件，避免污染学习表。
 
+
+
 ## 8. 解码窗口的时间去向（验证器剖面）
 
+
+
 `STRATA_VERIFY_PROFILE=1 STRATA_DECODE_TIMING=1`，47K prompt，spec 4，每窗口约 14.9 ms：
+
 **verify 12.7 + draft 2.1 + commit 0.07**。verify 内部（ms/窗口）：
 
+
+
 | 部分 | GDN 层 | QSA 层 | 合计 |
+
 |---|---:|---:|---:|
+
 | 专家计算 | 1.68 | 0.58 | 2.26 |
+
 | 超连接（norm+down+up） | 1.82 | 0.56 | 2.38 |
+
 | 主干 GEMM/递归/attention | 2.8 | 2.4 | 5.2 |
+
 | 输出头 | — | — | 0.87 |
+
 | 路由 | 0.43 | 0.15 | 0.58 |
 
+
+
 已核过、没有余量的开关：gfx11 的超连接 Q8 权重默认已开（0.33 GiB）；`STRATA_ATTN_DAILY` 是 CUDA-only；
+
 hipBLASLt 的解码形状全命中（13,710 次 launch、0 fallback）。验证器剩下的只有内核级融合（估计 +3–4%），未做。
+
+
 
 ## 9. 实测无效的方向（别浪费时间）
 
+
+
 | 方向 | 结果 | 原因 |
+
 |---|---|---|
+
 | 4070 512K 补丁：分层连读 / 跨块续驻 | `STRATA_LM_HIP=1` 可跑，但 511K 冷读 **1,041.6 vs 3,171.6 tok/s（慢 3 倍）** | 专家流式 136.8 GB，瓶颈是专家换入不是 KV |
+
 | 4070 512K 补丁：热专家驻留 | 本机 10,240 专家、11.28 GiB 全在显存 | 该杠杆针对 8 GB 卡溢出，本机前提不存在 |
+
 | 4070 补丁：融合 IQ 下投影 | 未合入 | `moe_fused_iq.cu` 该段是 CUDA-only（`#if !defined(__HIPCC__)`），HIP 分支加成员直接编译失败 |
+
 | `--lookup-chain 3` | copy 任务 1,024 token 只触发 3 个窗口、接受 1/3 条；decode 无收益 | DFlash2 下链式草稿几乎不命中；还把 spec 窗口 6→8 抬高成本 |
+
 | `--lookup-max-t 8` | copy 224.3 vs 228.4 tok/s | 无收益 |
+
 | 0.1.75 Q4_OPT（0.1.75 q4_lite 解码内核） | 窗口均值 14.540 vs 14.151 ms（全开 vs 编译掉） | 256×8 融合路由在本机慢 0.47 ms/窗口；GEMV 宽度特化约等于零，见第 4 节 |
+
 | 降温采样（temp 0.7 / 0.0） | 47K decode 145.0 / 159.7，copy 207.5 / 224.0（temp 1.0 为 145–228 区间） | 接受率没起来（41.7% vs 50.7%），单次样本噪声 ±25%，不算提速 |
+
 | MTP 草稿 Q8_0（1.9 GB） | 147.0 vs 155.7 tok/s，接受 49.5% vs 53.8% | 无收益，多占 1.4 GB 显存 |
+
 | DFlash2 草稿 Q8_0（539 MB） | 159.6 vs 173.4 tok/s | 无收益，多占 0.3 GB |
+
 | spec/conf 扫描（3/4/5/6 窗口 × conf 0–0.2） | 145–193 tok/s，同配置三次 192.9/141.9/149.7 | 单次 64-token 样本噪声 ±25%，调参层面到顶 |
+
 | 升级上游 v0.2.28（0.1.75） | 47K prefill 1,581.9 vs 2,962.2，decode 138.1 vs 150.6 | 全面更慢，且 dflash2 写死形状拒 Qwen4 pack |
+
+
 
 结论：47K decode 的真实区间约 145–185 tok/s，想再上一个量级要靠更强的草稿器或 verify 路径改造，不是开关能解决的。
 
+
+
 - `STRATA_GFX11_DEFAULTS=0`（一次性关掉全部 25 个 gfx11 精确开关）：输出仍退化 → 不是某个快速内核的几何错。
+
 - gguf 侧补 `attn_qkv_gate` 拆分：本 pack 的 `index.txt` 里 qkv 与 gate 本来就已拆好，加了无变化。
+
 - 逐项单独编译验证、全部不是端到端退化原因的：`0001` prefill taps、`0003` q4opt 回移植、alesha DFlash2 四文件、jordan `rdna_gr` 几何补丁。
+
+
 
 ## 13. 四件流程改进（2026-12-09 晚，全部落地并跑过）
 
+
+
 1. **部署验收门 `bench/accept_gate.py`**：候选 exe 必须同时过两关才允许谈速度/上线——
+
    (a) 真实聊天 prompt（pack 自带 chat template，用**现役 control 面**的 ChatTemplate 渲染，含 `{% generation %}` no-op 扩展）
+
    的贪心续写连贯性（无 ≥8 连同 token、无重复三元组 ×4、非空白/标点/数字主导）；
+
    (b) 与参照 exe 在 temp 0 下**前 32 个生成 token 逐位相同**。
+
    实测：生产 vs 生产 = PASS；生产 vs 自建树 = FAIL（第 2 个 token 分叉）。合成 ids 不再作为验收依据。
+
 2. **核级对拍的负 scale 压力臂**（`patches/0013` 更新）：k8v4 的 V 池按引擎真实写法生成（fwht256 旋转 + ggml q4_0，d=max/−8），
+
    并打印负 scale 块占比（随机池天然 ~50%）；`QA_NEG=1` 把全部块 scale 翻负做全负压力臂。两臂均 PASS（3.50× / 3.25×）。
+
 3. **必修项清单 `bench/patch_audit.py`**：宣布"某棵树跑不了 Qwen4"之前先跑它。6 项必修（#7835、PLE 行数×2、IQ2 down、
+
    q4_0 符号、k8v4 对拍臂）+ 3 项可选（rdna_gr 几何、DFlash2 参数化、gguf 融合拆分）。
+
    实测：自建树 6/6 在；公开 v0.2.25 树 6/6 缺。
+
 4. **根因追到"解码路径"为止，未闭环，故不上线**：`STRATA_LOGITS_DUMP` 对比证明**prefill 与第一个 verify 窗口的 logits
+
    两 exe 几乎逐位相同**（max|diff| 5.2，量级 8.6e11），但提交 token 从第 2 个起分叉 → 差异在解码/提交路径而非 prefill。
+
    已排除：rdna_gr 补丁、#7835、STRATA_EXP_MODE=8、STRATA_HIP_WMMA=0、去 cvec、v0.2.27/28/29 的 exp_mode/expdec 判据（逐行相同）。
+
    下一步探针：逐步 logits dump + hc read trace 对比。**验收门红 = 不上线**，生产 exe 保持 `a075ad75`。
+
+
 
 ## 14. 解码路径根因：闭环到工具链层（2026-12-09 深夜）
 
+
+
 用 `STRATA_LOGITS_DUMP`（记录 = 24 B 头 + T×n_vocab 个 f32，**必须按头解析**）对比生产 exe 与自建树：
 
+
+
 - 第一个解码步 logits maxdiff **5.195**（量级 6.66）；生产 exe 连跑两次差 **0**（确定性，排除噪声）。
+
 - 关 `STRATA_RDNA_Q6K` → **0.3604**：主犯是 Q6_K 头 GEMV（`rdna_mmvq.cu`，wave32/DPP 密集）；其余开关残差 ≥0.32，无单开关清零。
+
 - `-O2` 整树重编与 `-O3` 逐位同（5.195）→ 与优化级无关；`-O0` 汇编直接失败：
+
   `Invalid dpp_ctrl value: wavefront shifts are not supported on GFX10+` → 该 clang 对 gfx11 的 wave 操作 lowering 脆弱。
+
 - 源码同一性：`rdna_mmvq.cu` 基线 == v0.2.28；v0.2.29 增量仅 Strix Halo / RDNA23；exp_mode/expdec/hip_exp8_auto_enabled 四版逐行同。
+
 - 几何（GGUF meta vs 编译常量）逐项一致。
 
+
+
 结论：差异变量 = **编译器**。生产 0.1.73 用 TheRock `therock-dist-windows-gfx110X-all-10.2.0a20261022`（clang 24）编；
+
 本仓库的自建树用 ROCm 7.2 / clang 21 + VS2026（一个已知"不被支持"的组合）。prefill 的 WMMA 路径不受影响，decode 的 DPP/shuffle 核受影响。
+
 **最后一步对照重编需要该 TheRock 工具链**（原 tarball 已删、URL 未入档、nightlies/S3/PyPI 探测均 404）；拿到后重编 → 验收门绿 → 才上线。
+
+
 
 ## 15. 闭环：找回生产工具链并重编上线（2026-12-09 夜）
 
+
+
 第 14 节的工具链假设已证实：**同一棵源码树，clang 21 编验收门 FAIL、clang 24 编验收门 PASS**。
 
+
+
 镜像（已验证可下）：`https://nightly.repo.amd.com/rocm/whl-next/<包名>/`（curl 需 `-L`），四个 wheel 同取 `10.2.0a20261022`：
+
 `rocm-sdk-devel`（268 MB）、`rocm-sdk-core`（830 MB）、`rocm-sdk-device-gfx1100`（214 MB）、`rocm-sdk-libraries`（125 MB，hipblas/rocblas/tensilelite 的 dll 只在这个包里）。
+
 解包后拼统一树：`bin`/`include` 用 junction，`lib` 合并拷贝（`*.lib` + `*.dll.a`），并把 core 的 `include` 覆盖合并进 devel 的（devel 缺 `hip/hip_runtime.h`）。
+
 构建见 `tools/build-pr7774-tr24.bat`（clang-cl 会被 cmake 3.31 的 VS18 MSVC 版本检测卡住；用 clang/clang++ + `SIMULATE_ID=MSVC` + `-Xclang -fno-cuda-host-device-constexpr`）。
+
+
 
 实测（47K，DFlash2，同会话对照）：
 
+
+
 | 臂 | prefill | decode 256 | 草稿接受 |
+
 |---|---:|---:|---:|
+
 | 生产 exe | 3,573.8 | 253.0 | 74.9% |
+
 | tr24 + `STRATA_HIP_WMMA=0` | 3,805.6 | 258.8 | 74.9% |
+
 | tr24 + `STRATA_HIP_WMMA=1`（q4_0-V 补丁开） | 4,322.0 | 211.1 | 53.9% |
 
+
+
 **q4_0-V 注意力补丁改的是 prefill 隐藏态的 fp 舍入，而 DFlash2/MTP 草稿正是吃这些隐藏态** → 接受率 74.9%→53.9%，decode 净亏 17%。
+
 所以补丁保留为可选（`=1`），默认关；tr24 以 `WMMA=0` 上线（47K +6.5%、503K −4.9%，长文为主者可回滚生产 exe）。
+
+
 
 ## 16. attn_chunk 值累加循环的四 cell V 预取（2026-12-10，prefill +3.6%，逐位通过）
 
+
+
 `patches/0015`。开关 `STRATA_ATTN_VPIPE`，**默认开**，`=0` 关闭（编译期模板参数 `VPIPE`，两个实例都在 exe 里）。
 
+
+
 **为什么要动它**：`clang -S` 反汇编（gfx1100，clang 24）显示旧的值累加循环**每 cell 一条依赖链** ——
+
 先 `global_load_d16_b16`（q4_0 的 `d`）、再 `global_load_d16_u8`（nibble 字节），紧跟 `s_waitcnt vmcnt(0)`，
+
 64 个 cell 每个都吃两次全额读延迟。改法是把 4 个 cell 的 V 读一起发出再按原顺序 fold，
+
 `fmaf` 的表达式与顺序一字未动 → 逐位相同；遇到 masked cell（page −1）整组退出，落到原标量循环收尾。
 
+
+
 **评分循环不要再手写预取**：同一个反汇编里，clang 已把 32 次 8 字节 K 读合并成 16 条 `global_load_b128` +
+
 `vmcnt(3)`，即 4 级流水。原方案估的 +9~14% 是按"整个注意力核零预取"推的，实测只有值累加这半段暴露。
+
+
 
 实测（同 exe、同 46,998-token ids、生产配置、贪心、每轮新进程、off/on 交替）：
 
+
+
 | 臂 | prefill（12 轮） | decode 256（5 配对） |
+
 |---|---:|---:|
+
 | `STRATA_ATTN_VPIPE=0`（旧循环） | 3,790 tok/s（3,777.5~3,799.6） | 175.1 tok/s |
+
 | `STRATA_ATTN_VPIPE=1`（默认） | **3,930 tok/s**（3,921.2~3,939.2） | 177.8 tok/s |
 
+
+
 → **prefill +3.6~3.8%，5/5 与 3/3 配对全胜，离散 <0.5%**；decode 在噪声内（单对摆动 ±16 tok/s）。
+
 寄存器与占用不变：108 VGPR / 10,752 B LDS / 0 spill，与关闭版完全一致。
 
+
+
 **核级逐位门（本仓库新增能力）**：`qsa_merge_daily_parity` 原先只在 CUDA 侧构建，补丁把它接进 HIP 侧目标，
+
 并加了 `chunks_only daily_chunk=2` 臂。gfx1100 实跑：
 
+
+
 ```
+
 [fp16] 291 / [int8] 292 / [q4_0] 292 / [k8v4] 293 = 1168 cases, 0 differ -> PASS
+
 ```
+
+
 
 覆盖 cap 2051/2112/32768、width −1..INT_MAX、n_q 1..6、`-1` 页造成的整块掩盖、乱序与重复选择，
+
 全部 `memcmp` 比较（不是容差）。
 
+
+
 **一个方法论坑**：不要用"两个 exe 比 logits"验逐位。同一 exe 基线自己跑两轮，logits 就能差 12~22、输出都能翻
+
 （MTP 草稿窗口的自适应长度按测得的步进耗时选窗口，是个时钟相关的决策）。逐位只能**在同一进程内**验，
+
 跨进程只能比速度。
+
+
 
 ## 17. 逐位不变的注意力还能不能更快：还有两次，都判死（2026-12-10）
 
+
+
 第 16 节的 V 预取是这条线上最后一个有收益的点。之后又试了两条，都是**逐位通过、速度无收益**，因此都没上线；
+
 写在这里是为了让别人不用再试。
 
+
+
 **(a) 把评分的部分和边算边归约，压寄存器抬占用** —— `patches/0016`（未部署）。归约树的第一步
+
 `a[l] += a[l+16]` 折进产生部分和的循环里，操作数与顺序不变 → 逐位相同（`qsa_merge_daily_parity` 1168 例 PASS）。
+
 结果：**VGPR 只从 108 降到 105**，不是预期的一半。原因写在 ISA 里——这颗核的寄存器地板是**加载流水**不是部分和数组：
+
 `s_waitcnt vmcnt(3)` 要同时挂 4 个 8 值 K 缓冲（32 个寄存器）。105 与 108 都落在 112 这一档，占用不变
+
 （4 wave/SIMD、2 block/CU），3 配对实测 3,939.9 vs 3,942.0 tok/s（+0.05%，噪声）。已回退。
 
+
+
 **(b) 用 LDS 分四分之一段暂存 K 行，把重复解包去掉** —— 算了账没做。评分阶段同一 cell 的 K 行被 4 个头对线程组各解包一次
+
 （G=8、HPT=2）；LDS 暂存能把全局读与解包各降 4×，但**指令总数只降 ~11%**，还要多占 16 KB LDS，
+
 估到端到端约 +1%，风险大于收益。
 
+
+
 **顺带把一个常见误会钉死**：不要以为换更重的量化包（IQ4_K / IQ5_K）能让专家“用上 FP16 张量核”而变快。
+
 `h11p_takes_pair`（`moe_fused_iq.cu`，HIP 分支）覆盖 `IQ3_XXS + IQ4_NL/Q2_0`，`PF_F16=2`
+
 （`native_h11p_kernel`，FP16 WMMA）本来就是 gfx11 默认，启动行 `40 of 40 layers on the FP16 path` 就是它；
+
 同 pack 的 A/B（int8 强制 1321.3 / h11p 1332.4 / native_f16 1325.4 tok/s）是噪声级。换 IQ4_K/IQ5_K 是同一颗核 +
+
 更多字节（5.09 vs 3.06 bpw），**只会更慢**，换来的是质量。`STRATA_PF_FUSED=1`（int8 融合核）在 gfx11 也不可用：
+
 `native_supported` 里 `if (env < 0) return d.w12;`（w12 仅 gfx12），显式开还要求整套 `setup_one` 全成。
+
+
 
 ## 18. 让 IQ3_XXS 系包的 experts 进融合 FP16 张量核：down 分派的一行 + 10.9%（2026-12-10）
 
+
+
 `patches/0017`，开关 `STRATA_PF_DOWN_IQ`，**默认开**（`=0` 回到旧路）。
 
+
+
 **现象**：47K prefill 的相位表里有一行 `dequant 638 ms`，而且 `STRATA_PF_F16=0/1/2` 三臂**一模一样到小数点**——
+
 说明专家从来不在 FP16 WMMA 对核上。加一行诊断打印（`STRATA_PF_NATIVE_DBG`）后原因很直白：
 
+
+
 ```
+
 strata pf-native dbg: gu=16 down=21 ok=1 gu_cov=1 d_cov=0 env=1 h11p=1 takes=0      ← 13 种格式组合全是这样
+
 ```
+
+
 
 融合核整套 setup 是全成的（`ok=1`）、门/升格式被覆盖（`gu_cov=1`）、FP16 对核开着（`h11p=1`），
+
 **只有 down 名单把它挡了**：名单里是 `Q2_0 / IQ4_NL / Q5_0 / Q5_1 / Q8_0`，而 IQ3_XXS 系包的 down 是
+
 `IQ2_XS / IQ3_XXS / IQ3_S / IQ2_S`。
 
+
+
 **真正的缺陷只有一行**：`GU256` 只对门/升选了“四子块”单元映射（`sub(s) = 2*(s&3)+uj`，一个线程解 4 个 32 值子块），
+
 down 侧被写死成“两子块”映射（`sub(s) = uj`）——那正好是 IQ4_NL / Q5_0 / Q5_1 / Q8_0 的形态，所以这个 bug 从没暴露。
+
 i-quant 的 down 因此解错了子块：`STRATA_PF_DM16=0` 时 down 输出全 0，打开时输出退化。
+
+
 
 **门（这两个目标此前只注册在 CUDA 侧，HIP 构建不编，所以 gfx1100 上根本跑不了；本补丁把它们接进 HIP）**：
 
+
+
 | 门 | 结果 |
+
 |---|---|
+
 | `prefill_decode_golden` | oracle 0 of 5,242,880 values differ；decode digests **144/144 组相等** |
+
 | `prefill_fused_iq_test`（新增 6 组 IQ down pairs，`STRATA_PF_F16=2`） | `native_h11p vs FP64 reference：rel RMS 6.296e-04，worst row 1.244e-03`；对照 int8 路自身对同一参考是 **1.45e-2**（新路准 23 倍）→ **parity passed** |
 
+
+
 **效果**（RX 7900 XT，47K，贪心，2 对）：prefill **3,908.8 → 4,335.5 tok/s（+10.9%）**，`dequant` 相 **638 → 0 ms**，
+
 启动行 `39 of 40 layers on the fused kernels`；decode 不变（110~115，噪声内）。
 
+
+
 **方法论（比这 10% 更重要）**：不要用端到端 token 流或 logits 相等来判内核改动。同一个二进制同一配置跑两轮，
+
 **预填后第一个 token 的 logits 就差 2.4~5.7**（248,320 维全量 max|d|），跨臂 6.3~8.5，两组区间完全重叠——
+
 这个比较天生不可判定。要么走上面这种“合成输入 + FP64/ggml oracle + 明确容差”的算子级门，
+
 要么走有现成 parity bench 的核级逐位（如 `qsa_merge_daily_parity`，1168 例 memcmp）。
+
+
 
 ## 20. 把同一批内核收益搬到另一个模型几何（Swift，512 专家）：重编 `flash_next` +10~11%（2026-12-10）
 
+
+
 本仓库的所有内核补丁都编在 **`-DSTRATA_GEOMETRY=q4_lite`** 里，那是 Qwen4-35B 的形状
+
 （`geometries/q4_lite.hpp`：n_expert 256 / 40 层 / hidden 2048 / ff 512）。另一个 pack
+
 （Swift-Qwen3.8-Flash-Next，`native_experts` v3/v4，**n_expert 512**、48 层）喂给这个 exe 会直接拒绝：
 
+
+
 ```
+
 strata generate: native_experts.txt: layer 0 blob is 1868800 B but its formats make 1196032
+
 ```
+
+
 
 换几何重编即可，同一份源码、只去掉那一个 `-D`（引擎默认 `flash_next`）：`build/build-pr7774-tr24-fn.bat`。
 
+
+
 ### 算子级门（都过）
 
+
+
 | 门 | 结果 |
+
 |---|---|
+
 | `prefill_decode_golden` 跨几何逐位 | q4_lite 版 `--write` 与 flash_next 版 `--write` 的文件 **6,817 B 完全相同（cmp 无差）**；flash_next 拿 q4_lite 的 golden 校验：`oracle (ggml to_float): 0 of 5242880 values differ`、`decode digests: 144 of 144 groups equal` |
+
 | `prefill_fused_iq_test` | 两个 pack 实际用的格式对全过：`IQ2_XS / IQ4_NL` rel RMS 4.03e-05（worst 1.05e-03）、`IQ3_XXS / IQ4_NL` rel RMS 4.97e-05（worst 8.81e-04）。该门 exit=1 仅因 `IQ3_XXS / IQ3_XXS`（down=IQ3_XXS）不在覆盖表里，三个 pack 都没用到 |
+
+
 
 ### 实测（47K ids，同机同 pack，greedy）
 
+
+
 | 模型 | 老 exe（0.1.70 批处理版） | flash_next 重编版 | 差 | decode |
+
 |---|---:|---:|---:|---:|
+
 | Swift iq3_xxs | 2,385.2 tok/s | **2,657.4 tok/s** | **+11.4%** | 59.5 → 59.2 |
+
 | Swift iq3_s | 2,045.0 tok/s | **2,261.1 tok/s** | **+10.6%** | 55.6 → 55.5 |
+
+
 
 与 qwen4 上那次 IQ-down 融合核的 +10.9% 同量级——同一来源（IQ down 走融合 FP16 张量核 + V 预取）。
 
+
+
 ### 部署的自包含目录（一个坑）
 
+
+
 新 exe 单独放一个目录不够：rocBLAS 初始化会找 `<exe目录>
+
 ocblas\library\TensileLibrary.dat`，
+
 缺了直接 `rc=0xC0000409` 退出。所以：
 
+
+
 ```
+
 D:\Strata\engine-swift-0.1.73-flashnext  strata.exe                       <- build-tr24-fn 的产物
+
   *.dll                            <- 生产 0.1.73 的全套运行时（amdhip64_7, hipblaslt-100202, libhipblaslt ...）
+
   rocm\ rocblas\ hipblaslt\ tuning\   <- 到生产目录的 junction
+
 ```
+
+
 
 回滚：配置里的 `exe` 字段改回 `D:\Strata\engine-patched-0.1.70-batch\strata.exe`。
 
+
+
 ### 不能照搬到另一个模型的开关（实测）
 
+
+
 `STRATA_HIP_WMMA=0` → Swift prefill **−20%**（2,772 → 2,218，qwen4 上它是对的，Swift 上不是）；
+
 `STRATA_SPEC_COST=1` → decode 69.5 vs 71.4（无收益）；
+
 `STRATA_ROUTE_WIN=1` → −4%；`--spec 6` → 67.1、`--spec 3` → 64.0（spec 4 最好）；
+
 `--ple-row-cache 8388608` → 无变化。Swift 上真正有效的只有：**换 exe(+11%) + `--prefill 32768`(+33.8% vs 6144)**。
+
+
 
 ## 10. 许可与来源
 
+
+
 - 本仓库文档、脚本、补丁：MIT。
+
 - Strata 引擎：MIT，Copyright (c) 2026 Niko1221 and the Strata contributors。
+
 - DFlash2 参数化实现：`alesha-pro/Strata`（MIT）。
+
 - prefill 块输入 taps 与 512K 补丁：`Sisyphbaous-DT-Project/qwen4-35b-a3b-strata-4070laptop`（MIT）。
+
 - Qwen4 权重与 DFlash2 checkpoint 各有自己的许可（Apache-2.0 / 见模型卡），本仓库不包含权重。
+
+
 
 实测日期 2026-12-07，单机、单次冷启动；decode 读数受采样内容影响，比较时看配对样本。
 
+
+
 ## 11. prompt 注意力的 q4_0 V
 
+
+
 > ❗**本节 v1 的结论已作废（2026-12-09 更正）**：下面那张表的 +20.2% 是在一个**有 bug** 的补丁上测的
+
 > ——q4_0 的 scale 可以为负，而代码用 `vmax > 0` 判断，负 scale 时 `vup = 0`、V 全 0，端到端输出全是同一个 token。
+
 > 修好的版本在 `patches/0012`，核级已通过（k8v4 3.34×），但**端到端仍不能与生产 exe 对齐**，原因见[第 12 节](#12-自建-pr-7774-树的必修项2026-12-09)。
 
+
+
 **问题**：`--kv k8v4`（int8 K + q4_0 V）下，prompt 注意力跑的是老的 FP32 逐 cell 点积内核，占 47K prefill 的 26%，
+
 实测只有 5% 峰值。本仓早就有为 AMD 写的 WMMA 注意力（`qsa_prompt_attn.cu`），但入口守卫只收 "int8 K + int8 V"，
+
 `v_q4 != nullptr` 直接返回 false。
+
+
 
 **改法**（`patches/0004`，7 hunk / 净新增 60 行，只动 `qsa_prompt_attn.cu`）：
 
+
+
 - `SmemWT` 加第二组 32 维 scale（`vs2[4][WCH]`），q4_0 块的两个 scale 组各用一半；
+
 - `q4_lo4/q4_hi4` 把 q4_0 的 4 字节 nibble 展开成 4 个精确 int8 码（和 int8 池 byte-for-byte 相同）；
+
 - `fetch()` 在 `v_q4 != nullptr` 时读本波的两个 q4_0 块，`chunk()` 展开进同一 LDS layout；
+
 - 入口守卫放行 "K int8 + V 为 q4_0"。
+
+
 
 **实测**（46,999 token，k8v4，同 exe 切 `STRATA_HIP_WMMA=0/1`，hipBLASLt 100500）：
 
+
+
 | 臂 | qsa attn | prefill |
+
 |---|---:|---:|
+
 | `STRATA_HIP_WMMA=0`（老 FP32 内核） | 3,128 ms | 3,858 tok/s |
+
 | 默认（WMMA + q4_0 V） | **1,502 ms** | **4,636 tok/s（+20.2%）** |
+
 | 生产 exe（上一版，DFlash2） | 3,399 ms | 3,574 / 3,763 tok/s |
+
+
 
 核级对拍：`hip_qsa_prompt_attn_bench` 同形状 int8 3.72×、k8v4 **3.21×**，与 FP32 偏差 4.3e-7（相对 1.8e-6）。
 
+
+
 **两个必踩的坑**：
 
+
+
 1. **必须用生产的 hipBLASLt 运行时**。用 ROCm 7.2 的 `hipblaslt.dll`（runtime 100202）时引擎打印
+
    `version mismatch: file=100500 runtime=100202; using hipBLASEx`，表被拒，同一 exe 的 47K 只剩 2,940 tok/s。
+
    把生产的 `rocm/bin/libhipblaslt.dll` 复制成 `rocm/bin/hipblaslt.dll` 后跳到 4,600。
+
 2. 公开树缺 IQ2 系 down 内核（16/17/22），GSQ-RCO 的逐层混用量化一启动就报
+
    `no GPU kernels`，要自己补三处（`STRATA_D_FMTS`、`lds_down_ok`、`native_down_lds_kernel`）。
+
+
 
 `STRATA_PA_FAST=1` 端到端无收益（attention 此时是 K/V 带宽受限，393 GB/s @ 1.68 GB/次）。
 
+
+
 ## 12. 自建 PR #7774 树的必修项（2026-12-09）
 
+
+
 公开 PR 树（`saatvik-viniak:qwen4-35b-a3b`，18d4670）里缺三样东西，而且**症状都是"输出退化"而不是报错**，
+
 不知道的话会以为是自己的配置错了：
 
+
+
 1. **`#7835`：q-split / attention-gate 写死 24 头**（`patches/0009`）
+
    `split_q_kernel` / `gate_attn_kernel` 按 Flash-Next 的 24 头 × 256 维写；Qwen4 是 16 头，于是每个 token
+
    多写 2048 个值，压到下一个 token 的 FP16 激活上 → prompt 尾部 logits 非有限（上游 issue #879），
+
    表现为 503 或"输出全 0"。三处改动：`QSA_NH/QSA_HD/QSA_QW/QSA_QFULL` 常量 + 两个 kernel + 两个 launch。
+
 2. **PLE 表行数写死 320,001,536**（`patches/0010`）
+
    Qwen4 的 `per_layer_token_embd` 是 `[128, 160003584]`（Q8_0 行 136 B → 21,760,487,616 B，和 engram-Q8_0 表示字节吻合）。
+
    差一倍 → 模型把 prompt 读成随机字符串（实测它把一句英文描述成 "a random string"）。
+
    改成 `kCompiledGeometry.ple_table_rows`，几何里给 Qwen4 160003584。
+
 3. **IQ2 系 down 内核缺失**（`patches/0011`）
+
    GSQ-RCO 的逐层混用量化里 down 有 IQ2_XXS / IQ2_XS / IQ2_S（类型 16/17/22），公开树没有 →
+
    启动直接 `layer 1's experts are ?/IQ2_XXS … no GPU kernels`。补 `STRATA_D_FMTS` 等三处。
+
+
 
 补齐这三项后引擎不崩、输出不再 NaN，但**质量仍不如现役生产 exe**（见下）。
 
+
+
 ### q4_0-V 注意力补丁的 v2 与它的 bug（`patches/0012`）
 
+
+
 v1（`0004`）有一条真 bug：**q4_0 的 scale `d` 可以是负数**（ggml 的 `d = max / -8`），代码却用
+
 `vmax = fmaxf(vs, vs2)` 后 `vup = vmax > 0 ? 16384 / vmax : 0` —— 负 scale 时 `vup = 0`，V 全变 0，
+
 端到端表现就是"输出全是同一个 token"。v2 改成按 `|d|` 取界、符号留在 `pv` 里，并恢复
+
 "warp 的 64 维 = 两个 32 维组，tile j<2 用组 0、j≥2 用组 1"。
 
+
+
 **核级验收**（`patches/0013` 给 `hip_prompt_attn_wmma` 加了 k8v4 用例；V 池按真实形态生成：
+
 整行 256 值 → `fwht256` 旋转 → ggml q4_0 量化；老核 `qsa_decode_attn_batch` 作参照）：
 
+
+
 ```bash
+
 build-pr7774.bat hip_prompt_attn_wmma
+
 HIP_VISIBLE_DEVICES=1 ./build-pr7774/hip_prompt_attn_wmma.exe 32768 1024 3
+
 ```
 
+
+
 | 臂 | vs FP64（老核 / 新核） | 新 vs 老 | 速度 |
+
 |---|---|---:|---:|
+
 | k8v4，ctx 32768，1024 queries | 3.27e-06 / 7.77e-06 | 1.1e-05（1.4e-6 of scale） | 15.30 → **4.39 ms/chunk（3.34×）** |
 
+
+
 **但端到端仍对不齐生产 exe**：同一份 512K 配置、同一个 pack，生产 47K decode 253 tok/s 且输出连贯；
+
 自建树（三项必修都补齐）输出退化成重复词。日志上唯一的实质差异是自建树多打三行
+
 `strata expdec: down type 16/17/22 … not covered: the default kernel runs`（生产 exe 一行都没有）
+
 → 两边专家 down 走的内核不同。而 `kExpModeDefault`、`expdec_down_ok`、`kExpFallback` 这三处判据在
+
 **v0.2.27 / v0.2.28 / v0.2.29 与 PR 树逐行相同**（已比对），所以不是版本问题，更像是生产那棵树的构建里
+
 有未记录的改动。**结论：本仓库不提供"替换生产 exe"的产物，只提供定位、补丁与证据。**
+
+
 
 ### 验收方法（血泪）
 
+
+
 **不要用合成的 token ids 判断质量**。ids 无意义时模型本来就会输出重复 token，退化看不出来。用真实文本走 serve：
 
+
+
 ```bash
+
 curl -s http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json"   -d '{"model":"<name>","messages":[{"role":"user","content":"Say hello in 5 words and explain why."}],"max_tokens":160}'
+
 ```
+
+
 
 连贯的 reasoning 才是通过；出现 `"1. 2. 5. 2. 3. 4…"`、`"The Word . The Word ."`、纯空白或数字串，就是数值坏了。
 
+
+
 ### 本轮的负结果（都不用再试）
 
+
+
 `STRATA_GFX11_DEFAULTS=0`（关掉全部 25 个 gfx11 精确开关，输出仍退化）、
+
 我加的 gguf `attn_qkv_gate` 拆分（pack 里本来就拆好了，撤掉无变化）、
+
 `0001` prefill taps、`0003` q4opt 回移植、alesha 的 DFlash2 四文件、jordan 的 `rdna_gr` 几何补丁 ——
+
 逐个单独编译验证，**全部不是端到端退化的原因**。
+
+
 
 ---
 
+
+
 ## 2026-12-11 这一轮（KV 编码 / 质量门 / 编译器）
 
+
+
 | 改动 | 结果 | 证据 |
+
 |---|---|---|
+
 | `--kv k8v4` → `--kv int8` | prefill **+5.4%**（47K）、decode 持平、KLD **0.0203 → 0.00135** | teacher-forced，8 位置，参考 fp16 |
+
 | `STRATA_PF_DOWN_IQ` 转正 | prefill **+10.2%**，KLD 0.001119、top-1 8/8 | 同上口径；算子门 prefill_fused_iq_test 亦过 |
+
 | 编译器 clang 21 → clang 24 | clang 21 慢 **27.3%**（3,422 vs 4,708 @47K） | 同源码同几何，两轮 |
+
 | `amdgpu_waves_per_eu(6)` 全格式 | **−0.10%，否证** | 2×2 轮 A/B |
 
+
+
 > nightly 上 `10.2.0a20261022` 已下架（现只留 `10.4.0a20261207~10`），且 10.4 的编译器仍是 **amdclang-24**
+
 > —— clang 24 是 AMD Windows 工具链当前天花板。clang 21 编的 exe 也不能直接用 TheRock 的 DLL（rocBLAS 98 / cuBLAS status 6）。
+
+
+
+## 21. MTP 草稿层精度：Q4_K → Q8_0（2026-12-11）——接受率 +6.9 点，白拿
+
+在用的 MTP 专家是 4-bit 的。换成 8-bit 后（同一个 shard 重导，dense.bin 逐字节不变）：
+
+| | 接受率（6 seed） | decode | prefill | 显存 |
+|---|---|---|---|---|
+| Q4_K（原） | 59.2% | 167.1 | 4,575.8 | 522 MB |
+| **Q8_0（新）** | **66.1%** | **~178** | 4,639.4（噪声内） | 925 MB（+403 MB） |
+
+6 个 seed 里 5 胜 1 负，三个独立批次方向一致（65.3 / 67.8 / 62.5）。
+
+```
+python tools/mtp_rt_qwen4.py --gguf <已打 12-07 补丁的 shard1>     --out D:\StrataModels\mtp\qwen4-rt-q8-20261207 --experts-q8
+```
+
+**到头了**：dense 全 BF16 走不通（`mtp.cpp:489` 硬编码 9 个张量必须 q8_0，走 `native_mmvq`，无 BF16 变体）；
+更准的权重公开渠道也没有——官方 `Qwen/Qwen4-35B-A3B` 是旧版（−5.7 点），ModelScope 与 HF 逐字节相同，
+MTPLX 的 MLX 包布局不兼容（corr 0.00036），ISTA 的 12-07 补丁只以 Q4_K 分发。**Q8_0 是精度终点。**
+
+顺带两个测量：spec 4 仍是最优（spec 3 打平、5/6 崩），每步耗时 `≈ 7.3 + 2.2 × spec` ms；
+真实中文语料 47K 的接受率是 **53.8%**（合成英文模板 62.4% 偏乐观 8.6 点），真实 decode 区间 **153~180**。
+
+详见 [docs/2026-12-11-mtp-precision-q8.md](docs/2026-12-11-mtp-precision-q8.md)。
+
+---
 
 ## 文档
 
+
+
 - [trellis vs 表查家族：四家引擎同卡横向查证](docs/2026-12-11-trellis-vs-table-quant-gfx1100.md) — 本机 4,670 已是 trellis 家族在 gfx1100 上最快（EXL3 只有 505–1,180）；同模型在 RTX 3090 上是 5,057，只差 7.6%
+
 - [草稿器怎么选：MTP 与 DFlash2 的内容分工](docs/2026-12-11-drafter-selection.md) — 代码类 DFlash2 赢 32%，叙述类 MTP 赢 8%；市面更高接受率的草稿器全是 MLX/CUDA
+
 - [TTFT 与 Swift Flash-Next 重编](docs/2026-12-10-ttft-and-swift-flashnext.md)
+
 - [验证工具说明](bench/README-validation.md) — 四个 harness：`wpe_ab.py` / `kld_downiq.py` / `speccheck.py` / `mtp_vs_df2.py`
+
