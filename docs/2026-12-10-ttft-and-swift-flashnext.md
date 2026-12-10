@@ -3,7 +3,7 @@
 摘自本机 `strata专家自学习配置.txt` 第八十三~八十六节，原文未改（仅加标题层级）。
 每一项都带本机实测数字与依据；负结果同样保留，避免重复试。
 
-八十三、TTFT 第二轮：PLE 表搬出 RAM + 撤 #3431 守卫（2026-12-10，均已落地）
+## 八十三、TTFT 第二轮：PLE 表搬出 RAM + 撤 #3431 守卫（2026-12-10，均已落地）
 
 ★① `--ple-io ram` → `direct` + `--ple-row-cache 8388608`（纯配置）：
    CLI 实测（47K ids、max-new 256，wall = 载入+预填+解码）：
@@ -26,7 +26,7 @@
    → 与改动前（20.2 / 3.60 / 0.13 / 0.45 / 0.40）相比：首轮没变快，说明 serve 的首轮不在 PLE 上；
    要再降只能动"预热真实前缀"或"砍 prompt 长度"。
 
-八十四、TTFT 第三轮：③⑤⑥ 的执行结果（2026-12-10，③⑤ 判无效，⑥ 是唯一剩下的线性杠杆）
+## 八十四、TTFT 第三轮：③⑤⑥ 的执行结果（2026-12-10，③⑤ 判无效，⑥ 是唯一剩下的线性杠杆）
 
 ★③「启动后预热真实前缀」——**不成立，已否**。实测（serve，系统提示 = 32 个技能的 description 拼成 80,186 字符）：
     新对话第 1 轮（全量读）                TTFT **7.21 s**
@@ -49,7 +49,7 @@
 ★汇总：serve 路径现在的首字 = 载入 20 s + 首轮 3.6 s（24k） / 7.2 s（30k 系统提示）；续聊 0.09~0.2 s。
   已定的两项收益（第八十三节）在 CLI 路径确定（+26% 预填、−8~11 s 载入），serve 载入那 20 s 仍未拆开。
 
-八十五、这两天的 qwen4 改进哪些能搬到 Swift（iq3_xxs / iq3_s）（2026-12-10）
+## 八十五、这两天的 qwen4 改进哪些能搬到 Swift（iq3_xxs / iq3_s）（2026-12-10）
 
 ★前提事实（决定了能搬什么）：两套 Swift 配置跑的是 **老 exe** `engine-patched-0.1.70-batch\strata.exe`（11-29），
   不是 0.1.73 那个。把 Swift pack 喂给 0.1.73（q4_lite 几何）会直接拒绝：
@@ -81,7 +81,7 @@ t`，不能混。
 ★若要给 Swift 也吃内核收益：构建命令 `D:\StrataSrc\build-pr7774-tr24.bat`（不带几何参数或 -DSTRATA_GEOMETRY=flash_next），
   产物需先过算子级门（prefill_fused_iq_test / prefill_decode_golden），再换 Swift 配置里的 `exe` 字段；未做，属下一步。
 
-八十六、Swift 吃到 qwen4 那批内核收益：按 flash_next 重编 + 算子级门（2026-12-10，已上线）
+## 八十六、Swift 吃到 qwen4 那批内核收益：按 flash_next 重编 + 算子级门（2026-12-10，已上线）
 
 ★做法：同一份打补丁的源码（D:\StrataSrc\pr7774\src\engine），换几何常量重编一个 exe。
   `D:\StrataSrc\build-pr7774-tr24-fn.bat` = build-pr7774-tr24.bat 去掉 -DSTRATA_GEOMETRY=q4_lite（回到引擎默认 flash_next），
