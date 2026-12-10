@@ -1,13 +1,23 @@
 # Qwen4-35B-A3B 在 RX 7900 XT（gfx1100）上的 Strata 提速配方
 
+> **Strata 0.1.73 on AMD RX 7900 XT (gfx1100, Windows HIP)** — 4,334 tok/s @ 47K prefill, 180 tok/s decode with MTP draft, fused FP16 tensor-core experts for IQ3_XXS/IQ3_S/IQ2_XXS/IQ2_XS, hipBLASLt tuning table, operator-level golden tests. 19 sections: what worked and what did not.
+
 本机实测（Windows 11 + ROCm 10.2 wheel + Strata 0.1.73 q4_lite / PR #7774 树）：
 
-| 项目 | 结果 |
-|---|---:|
-| 47K 冷读 prefill（本版，q4_0-V 注意力补丁 + hipBLASLt 表） | **4,676 tok/s**（10.05 s；上一版 3,763） |
-| 503K 冷读 prefill（503,422 token） | **3,546 tok/s**（141.96 s；上一版 3,172） |
-| 47K decode（MTP spec 4） | 232.7 tok/s（256 token） |
-| 47K decode（DFlash2 spec4 conf0，上一版） | 253.0 tok/s（256 token，接受 74.9%） |
+## 按长度分档的现役数字（本机 2026-12-10，q4_0-V + iq3xxs 融合核 + MTP）
+
+| prompt 长度 | prefill | decode（MTP spec 4） | 首字（serve） |
+|---|---:|---:|---:|
+| 5K | 4,126 tok/s | 195.0 tok/s | 0.17 s（新对话）/ 0.09 s（续轮） |
+| 24K | 4,272 tok/s | 179.0 tok/s | 3.58 s 首轮 |
+| 30K（全量系统提示） | — | — | 7.2 s 首轮 |
+| 47K | **4,334 tok/s** | 180.0 tok/s | — |
+| 115K | 4,173 tok/s | 165.0 tok/s | — |
+| 503K | 3,546 tok/s | 133.9 tok/s | — |
+
+> 同口径（同 exe、同 pack、`--kv k8v4`、greedy、47K 用真实文本）；页顶旧表里的 4,676 是另一轮
+> （`STRATA_Q4_V=2` 的 802K 冷读口径），不是同一件事，别混用。
+
 
 四个真正有效的改动，按收益排序：
 
@@ -374,69 +384,6 @@ i-quant 的 down 因此解错了子块：`STRATA_PF_DM16=0` 时 down 输出全 0
 **预填后第一个 token 的 logits 就差 2.4~5.7**（248,320 维全量 max|d|），跨臂 6.3~8.5，两组区间完全重叠——
 这个比较天生不可判定。要么走上面这种“合成输入 + FP64/ggml oracle + 明确容差”的算子级门，
 要么走有现成 parity bench 的核级逐位（如 `qsa_merge_daily_parity`，1168 例 memcmp）。
-
-## 19. 首字（TTFT）：两项落地 + 三项实测无效（2026-12-10）
-
-首字拆成两段量：**进程起来到 `/health` 就绪**、**第一条请求拿到第一个 token**。
-用 `bench/ttft_ab.py`（走启动器同一条链，逐请求读 SSE 首包）实测：
-
-| 配置 | 起来到就绪 | 首条请求 | 同对话续轮 | 编辑重发 | 新对话短问 |
-|---|---:|---:|---:|---:|---:|
-| `--ple-io ram` + `STRATA_PLE_BATCH=0` | 20.2 s | 3.60 s | 0.13 s | 0.45 s | 0.40 s |
-| `--ple-io direct` + 守卫撤掉（本版） | **20.1 s** | **3.58 s** | **0.13 s** | **0.20 s** | **0.17 s** |
-
-### 落地 ①：撤 `STRATA_PLE_BATCH=0` 守卫 —— 预填 **+26.2%**
-
-上游 #3431（批量 PLE 在 gfx1100/Windows HIP 上随机把 64 token 以上的 prompt 静默读错）在本树已修：
-`engine/src/program/generate.cpp:25744-25790` 预留 1 TiB 以下地址空间、引擎跑在新线程上，注释原文
-"about one start in ten an alias covered the engine thread's stack"，**默认开启**（`STRATA_STACK_ISOLATE=0` 才关）。
-本机复核：批量 PLE 连跑 **20 次启动**，前缀全同、max logit 12.3~15.5、无退化轮（守卫开着时 2 次启动反而出现 2 个不同 id 流）。
-
-47K 实测：prefill **3,433.7 → 4,334.3 tok/s（+26.2%）**，decode 156.9 → 180.0（噪声内，不降）。
-`launcher/launcher.py` 里那个勾选框改为**默认关**（可手动开回）。
-
-### 落地 ②：`--ple-io ram` → `direct` + `--ple-row-cache 8388608`
-
-四组对照（47K ids、max-new 256，wall = 载入+预填+解码）：
-
-| 配置 | wall | prefill | decode |
-|---|---:|---:|---:|
-| ram + 守卫 | 35.1 s | 3,433.7 | 156.9 |
-| ram + 无守卫 | 32.2 s | 4,334.3 | 180.0 |
-| direct + 8M 行缓存 | **23.9 s** | 4,340.5 | 167.4 |
-| direct + 1M 行缓存 | **20.7 s** | 4,337.3 | 181.4 |
-
-载入省 8~11 s，预填与解码都不降。**注意：serve 路径 `/health` 就绪时间仍是 20.1 s** ——
-说明那 20 s 里 PLE 表不是主项（serve 侧还有别的开销），这条收益在 CLI 路径确定拿到。
-
-### 无效 ③：启动后预热真实前缀（**不成立**）
-
-serve，系统提示 80,186 字符（32 个技能描述拼成）：
-
-| 请求 | TTFT |
-|---|---:|
-| 新对话首轮（全量读） | 7.21 s |
-| 同对话续 1 轮 | **0.09 s** |
-| **另开新对话、系统提示完全相同** | **7.20 s** |
-
-引擎按**对话**停车（`--conversation-cache-slots`），**不跨对话复用同一个系统前缀**。
-"启动时预热前缀、用户开口即续聊"是 llama.cpp 的行为（单 KV 比公共前缀），Strata 不适用。
-
-### 无效 ④：`STRATA_PREFILL_CPU_SHARE=auto`
-
-auto：prefill 4,335.4 / decode 167.1；默认：4,337.6 / 176.8 → −0.05% 与 −5.5%（噪声内）。
-日志本来就有 `every expert is in the GPU cache (10240 of 10240): the CPU prefill share has nothing to take`
-—— 专家全在显存，CPU 没有可分担的部分。
-
-### 无效 ⑤：`--prompt-cache` 三件套
-
-`--prompt-cache 16 --prompt-cache-every 2048 --prompt-cache-tail` 把启动顶到 **80.9 s**（20.2 s 的那台是别的配置）。
-单变量重测未做；三件一起上的结果不重复。
-
-### 还剩下的唯一线性杠杆
-
-固定 prompt 体积：本机 32 个技能 description 合计 **14,113 字符（≈7,000 tokens）**，最大一条 3,242 字符（23%）。
-按 4.2k tok/s：砍 3,000 字符 ≈ 0.36 s，砍一半 ≈ 1.7 s。零引擎风险，但要改全局技能文件。
 
 ## 10. 许可与来源
 
