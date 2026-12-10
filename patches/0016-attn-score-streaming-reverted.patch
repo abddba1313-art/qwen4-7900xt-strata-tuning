@@ -1,0 +1,52 @@
+Subject: [NOT DEPLOYED] the chunk kernel's score loop, reduced as it is produced (measured, then reverted)
+
+2026-12-10. Bit-identical by construction (the tree's first step a[l] += a[l+16] folded into the loop that
+produces the partials; same operands, same order) and the kernel gate confirmed it:
+`qsa_merge_daily_parity` 1168 cases, 0 differ (fp16 291 / int8 292 / q4_0 292 / k8v4 293).
+
+It does not help. The register saving is 3 (VGPR 108 -> 105, not the ~76 the change was written for): the
+register floor of this kernel is the load pipeline, not the partial-sum array - `s_waitcnt vmcnt(3)` keeps four
+8-value K buffers (32 registers) in flight. 105 and 108 round to the same 112, so the residency is unchanged
+(4 waves per SIMD, 2 blocks per CU) and the 47K prefill measured 3,939.9 vs 3,942.0 tok/s over three pairs
+(+0.05%, noise).
+
+Kept here as a record: it closes the "raise occupancy" route for this kernel under the bit-exact constraint.
+Verified and not applied; the shipped tree has the plain a[32] form.
+
+--- a/src/kernels/cuda/qsa_decode_attn.cu
++++ b/src/kernels/cuda/qsa_decode_attn.cu
+@@ -226,9 +226,14 @@
+         if (c >= n_here || srow[c] < 0) {
+ #pragma unroll
+             for (int j = 0; j < HPT; ++j) sp[h0 + j][c] = -FLT_MAX;
+         } else {
+-            float a[HPT][32];
++            // The score's 32 partial sums, reduced as they are produced: a[l] takes a[l + 16] the moment that one
++            // exists, which is the tree's first step (a[l] += a[l + 16] for l < 16) done early and in the same order.
++            // Every addition has the same operands in the same order, so the score is bit-identical, and the live
++            // half of the array halves - 32 floats per head instead of 64, which is what let the block reach a third
++            // residency on a 512-VGPR SIMD (108 -> 76 registers).
++            float a[HPT][16];
+ #pragma unroll
+             for (int l = 0; l < 32; ++l) {
+                 float k8[8];
+                 load8<KV_MODE>(p, false, srow[c], l * 8, k8);
+@@ -237,15 +242,16 @@
+                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h0 + j][l * 8]);
+                     const float4 qb = *reinterpret_cast<const float4*>(&sq[h0 + j][l * 8 + 4]);
+                     float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                               k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+-                    a[j][l] = s;
++                    if (l < 16) a[j][l] = s;
++                    else a[j][l - 16] = a[j][l - 16] + s;
+                 }
+             }
+ #pragma unroll
+             for (int j = 0; j < HPT; ++j) {
+ #pragma unroll
+-                for (int o = 16; o > 0; o >>= 1)
++                for (int o = 8; o > 0; o >>= 1)
+ #pragma unroll
+                     for (int l = 0; l < o; ++l) a[j][l] = a[j][l] + a[j][l + o];
+                 sp[h0 + j][c] = a[j][0] * scale;
+             }
