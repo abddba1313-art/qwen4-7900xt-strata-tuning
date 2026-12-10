@@ -341,6 +341,40 @@ hipBLASLt 的解码形状全命中（13,710 次 launch、0 fallback）。验证�
 更多字节（5.09 vs 3.06 bpw），**只会更慢**，换来的是质量。`STRATA_PF_FUSED=1`（int8 融合核）在 gfx11 也不可用：
 `native_supported` 里 `if (env < 0) return d.w12;`（w12 仅 gfx12），显式开还要求整套 `setup_one` 全成。
 
+## 18. 让 IQ3_XXS 系包的 experts 进融合 FP16 张量核：down 分派的一行 + 10.9%（2026-12-10）
+
+`patches/0017`，开关 `STRATA_PF_DOWN_IQ`，**默认开**（`=0` 回到旧路）。
+
+**现象**：47K prefill 的相位表里有一行 `dequant 638 ms`，而且 `STRATA_PF_F16=0/1/2` 三臂**一模一样到小数点**——
+说明专家从来不在 FP16 WMMA 对核上。加一行诊断打印（`STRATA_PF_NATIVE_DBG`）后原因很直白：
+
+```
+strata pf-native dbg: gu=16 down=21 ok=1 gu_cov=1 d_cov=0 env=1 h11p=1 takes=0      ← 13 种格式组合全是这样
+```
+
+融合核整套 setup 是全成的（`ok=1`）、门/升格式被覆盖（`gu_cov=1`）、FP16 对核开着（`h11p=1`），
+**只有 down 名单把它挡了**：名单里是 `Q2_0 / IQ4_NL / Q5_0 / Q5_1 / Q8_0`，而 IQ3_XXS 系包的 down 是
+`IQ2_XS / IQ3_XXS / IQ3_S / IQ2_S`。
+
+**真正的缺陷只有一行**：`GU256` 只对门/升选了“四子块”单元映射（`sub(s) = 2*(s&3)+uj`，一个线程解 4 个 32 值子块），
+down 侧被写死成“两子块”映射（`sub(s) = uj`）——那正好是 IQ4_NL / Q5_0 / Q5_1 / Q8_0 的形态，所以这个 bug 从没暴露。
+i-quant 的 down 因此解错了子块：`STRATA_PF_DM16=0` 时 down 输出全 0，打开时输出退化。
+
+**门（这两个目标此前只注册在 CUDA 侧，HIP 构建不编，所以 gfx1100 上根本跑不了；本补丁把它们接进 HIP）**：
+
+| 门 | 结果 |
+|---|---|
+| `prefill_decode_golden` | oracle 0 of 5,242,880 values differ；decode digests **144/144 组相等** |
+| `prefill_fused_iq_test`（新增 6 组 IQ down pairs，`STRATA_PF_F16=2`） | `native_h11p vs FP64 reference：rel RMS 6.296e-04，worst row 1.244e-03`；对照 int8 路自身对同一参考是 **1.45e-2**（新路准 23 倍）→ **parity passed** |
+
+**效果**（RX 7900 XT，47K，贪心，2 对）：prefill **3,908.8 → 4,335.5 tok/s（+10.9%）**，`dequant` 相 **638 → 0 ms**，
+启动行 `39 of 40 layers on the fused kernels`；decode 不变（110~115，噪声内）。
+
+**方法论（比这 10% 更重要）**：不要用端到端 token 流或 logits 相等来判内核改动。同一个二进制同一配置跑两轮，
+**预填后第一个 token 的 logits 就差 2.4~5.7**（248,320 维全量 max|d|），跨臂 6.3~8.5，两组区间完全重叠——
+这个比较天生不可判定。要么走上面这种“合成输入 + FP64/ggml oracle + 明确容差”的算子级门，
+要么走有现成 parity bench 的核级逐位（如 `qsa_merge_daily_parity`，1168 例 memcmp）。
+
 ## 10. 许可与来源
 
 - 本仓库文档、脚本、补丁：MIT。
