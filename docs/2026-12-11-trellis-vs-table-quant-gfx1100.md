@@ -1,6 +1,6 @@
 # trellis 量化在 gfx1100 上到底能跑多快：四家引擎横向查证
 
-> 2026-12-11 · RX 7900 XT (gfx1100, Windows HIP) · Qwen4-35B-A3B (IQ3_XXS, 3.06 bpw)
+> 2026-12-11 · RX 7900 XT (gfx1100, Windows HIP) · [alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF) (GSQ-RCO 3.25 bpw / 14.03 GB, IQ3_XXS shard 15.54 GB)
 
 ## 一句话结论
 
@@ -10,6 +10,8 @@
 这不是"EXL3 没调好"——它的 decode 很强。是 trellis 这个编码家族在 AMD 上天生吃亏。
 
 ## 四家引擎的同卡数字
+
+本机用的权重来自 `alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`，同一仓库里配套齐全：`IQ3_XXS` 15.54 GB（在用）、`IQ3_S` 16.61 GB、`dflash2-q4_0-sel4.pack`、`expert-profile-40x256.bin`、`qwen4-35b-a3b-cvec-nht.gguf`、`mmproj-F16.gguf`。IQ3_S 就在同一个仓库，换档不用另找模型。
 
 | 引擎 | 编码 | gfx1100 可用 | prefill | decode |
 |---|---|---:|---|---|
@@ -23,6 +25,18 @@
 
 - **ik_llama.cpp**（3,511★，trellis 的性能标杆，自研 IQ1_KT–IQ4_KT、Gyro TQ）README 原话：唯一完整可用的后端是 **CPU 与 CUDA**，"Please do not enter issues related to ROCm, Vulkan, Metal…"。
 - **FITQ**（格式级最优：3-bit 解包 0.97 ops/weight、无 LUT、branchless、直接输出 INT8）实现状态表写明只在 NVIDIA sm_80 上硬件调过，**AMD / Intel / Vulkan 后端 "do not exist yet"**。
+
+## 跨平台参照：同一个 IQ3_XXS，3090 是 5,057
+
+这套权重的配套引擎是 [alesha-pro/Strata](https://github.com/alesha-pro/Strata)（268★，CUDA sm_86–sm_120 专用 fork，RTX 3090 优化，native GSQ-RCO IQ2/IQ3 内核，256K int8 KV + DFlash2），模型卡自报 1× RTX 3090 上 **prefill 5,057 / decode 1,039 tok/s**。
+
+| 平台 / 编码 | prefill |
+|---|---:|
+| RTX 3090 + IQ3_XXS（CUDA 原版 fork） | 5,057 |
+| **RX 7900 XT + IQ3_XXS（本机 pr7774 树）** | **4,670** |
+| RX 7900 XT + 表查家族（IQ4_K/IQ5_K） | 6,028–6,227 |
+
+同模型、同编码、同引擎家族，换平台只差 **7.6%**——**AMD 移植没有掉队**。真正拉开 28% 的是编码家族，不是 AMD vs NVIDIA。这也把「换 IQ4_XS 能到 6,000 左右」从猜测变成有据推断（参照值就摆在上一行）。
 
 ## 为什么 trellis 在 AMD 上吃亏
 
@@ -48,3 +62,6 @@
 ## 一句话
 
 **不是 trellis 没调好，是 trellis 在这张卡上就到这里；要更快只能换编码家族。**
+
+> 附：IQ3_S 与 IQ3_XXS 同为 trellis，同机实测反而慢 2.5%（1,617 vs 1,659 tok/s @36K 冷 prompt）。
+> 换 IQ3_S 是拿质量，不拿速度。
