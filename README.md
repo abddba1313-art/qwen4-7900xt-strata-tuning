@@ -1280,6 +1280,9 @@ gate 取未归一化的后半；④ attention 是**草稿层自己 K/V 的全窗
 
 详见 [docs/2026-12-11-mtp-forward-alignment.md](docs/2026-12-11-mtp-forward-alignment.md)。
 
+**权重**：[release `mtp-chain4b-20261211`](https://github.com/abddba1313-art/qwen4-7900xt-strata-tuning/releases/tag/mtp-chain4b-20261211) — `qwen4-rt-chain4b.zip`（925 MB，含 dense.bin 69.1 MB / experts.bin 855.6 MB 与两个 txt），SHA-256 见 release 说明，解包后直接替换 `--mtp` 目录。
+
+
 ---
 
 ## 文档
