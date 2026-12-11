@@ -1,0 +1,242 @@
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -1186,12 +1186,59 @@
+ // STRATA_MTP_FRONT_DUMP: pinned landing buffers for record_front's async copies (a sync copy is illegal
+ // inside the graph capture; an async one into pinned memory is recorded like any other node).
+ float* front_he = nullptr; float* front_hr = nullptr; int32_t* front_ht = nullptr;
+ size_t front_cap_e = 0, front_cap_r = 0, front_cap_t = 0;
+ int front_t = 0; int64_t front_n = 0, front_hc = 0;
+ 
++// STRATA_MTP_TRACE=<path> (diagnostic, off by default): every stage of the draft layer's round, so a PyTorch
++// transcription can be checked stage by stage instead of only at the argmax.  Pinned host buffers are filled by
++// async copies RECORDED into the round's graph (a sync copy is illegal in the capture); draft() writes them out
++// after the round's stream sync.
++float *tr_R = nullptr, *tr_mixed_a = nullptr, *tr_qcur = nullptr, *tr_attn = nullptr, *tr_bo = nullptr,
++      *tr_mixed_m = nullptr, *tr_y = nullptr, *tr_sample = nullptr, *tr_logits = nullptr;
++size_t tr_cap_n = 0, tr_cap_q = 0, tr_cap_l = 0;
++int tr_t = 0;
++int64_t tr_hcn = 0, tr_n_embd = 0, tr_hc = 0, tr_qw = 0, tr_nv = 0;
++
++static bool tr_on() {
++    static const bool on = std::getenv("STRATA_MTP_TRACE") != nullptr;
++    return on;
++}
++
++static void tr_alloc(float*& p, size_t n) {
++    if (p) { cudaFreeHost(p); p = nullptr; }
++    if (n) {
++        void* q = nullptr;
++        if (cudaMallocHost(&q, n * sizeof(float)) == cudaSuccess) p = (float*) q;
++    }
++}
++
++static void tr_reserve(int64_t max_t, int64_t n_embd, int64_t hc, int64_t qw, int64_t nv) {
++    if (!tr_on()) return;
++    tr_n_embd = n_embd; tr_hc = hc; tr_qw = qw; tr_nv = nv;
++    tr_hcn = hc * n_embd;
++    const size_t nN = (size_t) max_t * (size_t) tr_hcn, nQ = (size_t) max_t * (size_t) qw;
++    const size_t nL = (size_t) max_t * (size_t) nv;
++    if (tr_R != nullptr && tr_cap_n >= nN && tr_cap_q >= nQ && tr_cap_l >= nL) return;   // keep the captured pointers
++    tr_alloc(tr_R, nN);
++    tr_alloc(tr_mixed_a, nN);
++    tr_alloc(tr_mixed_m, nN);
++    tr_alloc(tr_bo, nN);
++    tr_alloc(tr_y, nN);
++    tr_alloc(tr_sample, nN);
++    tr_alloc(tr_qcur, nQ);
++    tr_alloc(tr_attn, nQ);
++    tr_alloc(tr_logits, nL);
++    tr_cap_n = nN; tr_cap_q = nQ; tr_cap_l = nL;
++}
++
++static void tr_copy(float* dst, size_t cap, const float* src, size_t n, cudaStream_t cs) {
++    if (dst != nullptr && src != nullptr && n <= cap)
++        cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToHost, cs);
++}
++
+ static void front_dump_reserve(int64_t max_t, int64_t n_embd, int64_t hc) {
+     if (std::getenv("STRATA_MTP_FRONT_DUMP") == nullptr) return;
+     const size_t nE = (size_t) max_t * (size_t) n_embd, nR = nE * (size_t) hc;
+     if (nE > front_cap_e) { if (front_he) cudaFreeHost(front_he); cudaMallocHost((void**) &front_he, nE * sizeof(float)); front_cap_e = nE; }
+     if (nR > front_cap_r) { if (front_hr) cudaFreeHost(front_hr); cudaMallocHost((void**) &front_hr, nR * sizeof(float)); front_cap_r = nR; }
+     if ((size_t) max_t > front_cap_t) { if (front_ht) cudaFreeHost(front_ht); cudaMallocHost((void**) &front_ht, (size_t) max_t * sizeof(int32_t)); front_cap_t = (size_t) max_t; }
+@@ -1235,12 +1282,13 @@
+         for (int c0 = 0; c0 < T * HC; c0 += 8) {
+             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
+             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
+             native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+         }
+         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
++        if (tr_on()) { tr_t = (int) T; tr_copy(tr_R, tr_cap_n, R_, (size_t) T * HC * N, cs); }
+         g_mp.stamp(2, cs);
+         // STRATA_MTP_FRONT_DUMP=<path>: the front's e and R'.  A synchronous copy is illegal inside this graph
+         // capture, but an ASYNC copy into PINNED host memory is recorded as an ordinary node, so the values land
+         // when the graph executes.
+         if (std::getenv("STRATA_MTP_FRONT_DUMP") != nullptr) {
+             const size_t nE = (size_t) T * (size_t) N, nR = nE * (size_t) HC;
+@@ -1266,12 +1314,13 @@
+                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
+                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+             }
+             q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
+         }
++        if (tr_on()) tr_copy(tr_mixed_a, tr_cap_n, mixed_, (size_t) T * N, cs);
+         g_mp.stamp(3, cs);
+         // ---- attention: K/V into the layer's own cache
+         if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
+         native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+         native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
+@@ -1362,26 +1411,29 @@
+                 err = "mtp: q split failed";
+                 return false;
+             }
+             norm_rope(qcur_, f32("self_attn.q_norm.weight"), (int) (T * NH), (int) HD, pos, cs);
+         }
+         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
++        if (tr_on()) tr_copy(tr_qcur, tr_cap_q, qcur_, (size_t) T * NH * HD, cs);
+         g_mp.stamp(5, cs);
+         const QsaAttnPools pools = qsa_attn_pools(st_);
+         if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
+             window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
+         else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
+         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
+         static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
+         if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
+         qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
++        if (tr_on()) tr_copy(tr_attn, tr_cap_q, attn_, (size_t) T * NH * HD, cs);
+         g_mp.stamp(6, cs);
+         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
+         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
+         native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
++        if (tr_on()) tr_copy(tr_bo, tr_cap_n, bo_, (size_t) T * N, cs);
+         g_mp.stamp(7, cs);
+         // ---- the MLP hyper-connection (the attention write folded in)
+         const bool qfuse_hc = mtp_qfuse_hc_on();
+         bool q8_mlp = false;
+         {
+             FusedGrArgs fa[kFusedGrMaxT];
+@@ -1395,12 +1447,13 @@
+                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
+                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+             }
+             q8_mlp = fused_gr_read_multi(fa, T, xn_, cs);
+         }
++        if (tr_on()) tr_copy(tr_mixed_m, tr_cap_n, mixed_, (size_t) T * N, cs);
+         g_mp.stamp(8, cs);
+         // ---- MoE: router, the 512 resident experts, the shared expert (on a branch beside them on CUDA), the
+         // combine, the write
+         NativeSharedWeights nsw;
+         nsw.gate_data = wq("mlp.shared_expert.gate_proj.weight", nsw.gate_type);
+         nsw.up_data = wq("mlp.shared_expert.up_proj.weight", nsw.up_type);
+@@ -1499,12 +1552,13 @@
+         if (T > 1 && native_moe_combine_enabled())
+             native_moe_combine_multi(parts_, w_, shared_, y_, N, K, T, cs);
+         // #783 PR-g (stuchapin909): the T residual writes in one launch (each token's R, block output and injection are
+         // its own, so doing them after the loop changes nothing)
+         if (!fuse_head_gr && !no_multi_gr)
+             gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);
++        if (tr_on()) tr_copy(tr_y, tr_cap_n, y_, (size_t) T * N, cs);
+         g_mp.stamp(12, cs);
+         // ---- the final mixer and the main model's head
+         bool q8_head = false;
+         if (fuse_head_gr) {
+             FusedGrArgs fa[kFusedGrMaxT];
+             for (int t = 0; t < T; ++t) {
+@@ -1535,18 +1589,20 @@
+             for (int t = 0; t < T; ++t)
+                 gr_read(R_ + (size_t) t * HC * N, f32("hyper_connection_mixer.hc_norm.weight"),
+                         bf16("hyper_connection_mixer.input_mix_weight_down.weight"),
+                         bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, own_gr_,
+                         sample_ + t * N, dummy_inj_, cs);
+         }
++        if (tr_on()) tr_copy(tr_sample, tr_cap_n, sample_, (size_t) T * N, cs);
+         g_mp.stamp(13, cs);
+         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+         const bool sub = dhead_ != nullptr;
+         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                     (int) nv, T, cs);
++        if (tr_on()) tr_copy(tr_logits, tr_cap_l, head_logits_, (size_t) T * (size_t) nv, cs);
+         g_mp.stamp(14, cs);
+         if (coupled_rec_) {
+             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
+             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
+             if (m_q_ != nullptr)   // STRATA_SPEC_PROB: a draw from q with its own stream, and q's list for the verifier
+                 spec_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
+@@ -1600,12 +1656,13 @@
+     return true;
+ }
+ }  // namespace
+ 
+ bool MtpDrafter::capture_prefill(int T, std::string& err) {
+     front_dump_reserve(max_t_, g_->n_embd, g_->hc);
++    tr_reserve(max_t_, g_->n_embd, g_->hc, g_->n_head * g_->head_dim, n_vocab_);
+     if (prefill_exec_[T]) return true;
+     using namespace strata::kernels;
+     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+     copy_i32_from_mapped(tok_, m_tok_, T, cs_);
+     copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
+     copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
+@@ -1619,12 +1676,13 @@
+     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
+     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
+ }
+ 
+ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
+     front_dump_reserve(max_t_, g_->n_embd, g_->hc);
++    tr_reserve(max_t_, g_->n_embd, g_->hc, g_->n_head * g_->head_dim, n_vocab_);
+     cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
+     if (exec) return true;
+     using namespace strata::kernels;
+     const int64_t HCN = g_->hc * g_->n_embd;
+     g_mp.init();   // (its allocation before the capture)
+     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+@@ -2195,12 +2253,44 @@
+                     std::fwrite(front_hr, sizeof(float), (size_t) front_t * (size_t) front_n * (size_t) front_hc, ff);
+                     std::fclose(ff);
+                 }
+             }
+         }
+     }
++    // STRATA_MTP_TRACE=<path>: the round's stage outputs, appended as
++    //   [int32 magic "MTTR"][int32 version=1][int32 p][int32 a][int32 T][int32 n][T x int32 tokens][n x int32 drafts]
++    //   then per stage: [int64 kind][int64 count][count x float]  kind 1 R' 2 mixed(attn) 3 qcur 4 attn 5 bo
++    //   6 mixed(mlp) 7 y 8 sample 9 head logits
++    if (const char* tp = std::getenv("STRATA_MTP_TRACE")) {
++        static int tr_written = 0;
++        if (tr_written < 4 && tr_t > 0 && tr_R != nullptr) {
++            ++tr_written;
++            if (std::FILE* tf = std::fopen(tp, "ab")) {
++                const int32_t magic[6] = {(int32_t) 0x4d545452, 1, (int32_t) p, (int32_t) a, (int32_t) tr_t, (int32_t) n};
++                std::fwrite(magic, sizeof magic, 1, tf);
++                std::fwrite(tokens, sizeof(int32_t), (size_t) tr_t, tf);
++                std::fwrite(drafts, sizeof(int32_t), (size_t) n, tf);
++                auto rec = [&](int64_t kind, const float* src, int64_t cnt) {
++                    const int64_t hdr[2] = {kind, cnt};
++                    std::fwrite(hdr, sizeof hdr, 1, tf);
++                    if (src != nullptr && cnt > 0) std::fwrite(src, sizeof(float), (size_t) cnt, tf);
++                };
++                rec(1, tr_R, tr_t * tr_hcn);
++                rec(2, tr_mixed_a, tr_t * tr_n_embd);
++                // record_rest always runs one row (a > 0 copies row a onto row 0), so stages 3..9 are single-row
++                rec(3, tr_qcur, tr_qw);
++                rec(4, tr_attn, tr_qw);
++                rec(5, tr_bo, tr_n_embd);
++                rec(6, tr_mixed_m, tr_n_embd);
++                rec(7, tr_y, tr_n_embd);
++                rec(8, tr_sample, tr_n_embd);
++                rec(9, tr_logits, tr_nv);
++                std::fclose(tf);
++            }
++        }
++    }
+     ms_draft += ms_since(t0);
+     ++rounds;
+     return true;
+ }
+ 
+ bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,

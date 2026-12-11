@@ -1,0 +1,85 @@
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -22,12 +22,15 @@
+ #include "strata/core/host_graph_launch.hpp"
+ #endif
+ #include "strata/core/remote_expert_opt.hpp"
+ #include "strata/core/dma_batch.hpp"
+ #include "strata/core/spec_prob.hpp"
+ #include "strata/core/spec_proposal.hpp"
++
++#include <algorithm>
++#include <numeric>
+ #if defined(_WIN32)
+ #ifndef NOMINMAX
+ #define NOMINMAX
+ #endif
+ #ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+@@ -4327,12 +4330,66 @@
+                     std::fprintf(stderr, "strata verify: STRATA_LOGITS_DUMP copy failed: %s\n", cudaGetErrorString(le));
+                     (void) cudaGetLastError();
+                 }
+             }
+         }
+     }
++    // STRATA_MTP_TOPK=<path> (training tap, off by default): per cell, the main model's top-K next-token
++    // distribution AND the final residual the draft layer reads, in one record - so a distillation target needs
++    // no re-derivation on the training side (a Python copy of the output path matched only ~82% of the sampled
++    // tokens, which made a soft loss worse than the hard label).  Record:
++    //   [int32 "MTPK"][int32 T][int32 n_vocab][int32 K][int64 pos0]
++    //   T int32 sampled next tokens, T*K int32 ids, T*K float32 probs (softmax over the selected logits),
++    //   T*(hc*n_embd) float32 residual rows
++    if (const char* tp = std::getenv("STRATA_MTP_TOPK")) {
++        static std::FILE* tkf = std::fopen(tp, "wb");
++        static const int kTop = 20;
++        if (tkf != nullptr) {
++            ensure_full_logits(T, true);
++            std::vector<float> lg((size_t) T * (size_t) n_vocab_);
++            const int64_t HCN = g.hc * g.n_embd;
++            std::vector<float> hr((size_t) T * (size_t) HCN);
++            const cudaError_t e1 = cudaMemcpy(lg.data(), head_logits_, lg.size() * sizeof(float), cudaMemcpyDeviceToHost);
++            const cudaError_t e2 = cudaMemcpy(hr.data(), R_, hr.size() * sizeof(float), cudaMemcpyDeviceToHost);
++            if (e1 == cudaSuccess && e2 == cudaSuccess) {
++                const int32_t hdr[4] = {(int32_t) 0x4b50544d /*"MTPK"*/, T, (int32_t) n_vocab_, kTop};
++                const int64_t hpos = pos0;
++                std::fwrite(hdr, sizeof hdr, 1, tkf);
++                std::fwrite(&hpos, sizeof hpos, 1, tkf);
++                std::fwrite(out, sizeof(int32_t), (size_t) T, tkf);   // the sampled token of each cell
++                std::vector<int32_t> ids((size_t) T * kTop), order((size_t) n_vocab_);
++                std::vector<float> pp((size_t) T * kTop);
++                std::iota(order.begin(), order.end(), 0);
++                for (int t = 0; t < T; ++t) {
++                    const float* row = lg.data() + (size_t) t * n_vocab_;
++                    auto cmp = [row](int32_t a, int32_t b) { return row[a] > row[b]; };
++                    std::nth_element(order.begin(), order.begin() + kTop, order.end(), cmp);
++                    std::sort(order.begin(), order.begin() + kTop, cmp);
++                    const float mx = row[order[0]];
++                    double s = 0.0;
++                    for (int k = 0; k < kTop; ++k) s += std::exp(double(row[order[k]] - mx));
++                    for (int k = 0; k < kTop; ++k) {
++                        ids[(size_t) t * kTop + k] = order[k];
++                        pp[(size_t) t * kTop + k] = float(std::exp(double(row[order[k]] - mx)) / s);
++                    }
++                }
++                std::fwrite(ids.data(), sizeof(int32_t), ids.size(), tkf);
++                std::fwrite(pp.data(), sizeof(float), pp.size(), tkf);
++                std::fwrite(hr.data(), sizeof(float), hr.size(), tkf);
++                std::fflush(tkf);
++            } else {
++                static bool said = false;
++                if (!said) {
++                    said = true;
++                    std::fprintf(stderr, "strata verify: STRATA_MTP_TOPK copy failed: %s\n",
++                                 cudaGetErrorString(e1 != cudaSuccess ? e1 : e2));
++                    (void) cudaGetLastError();
++                }
++            }
++        }
++    }
+     if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head
+         static bool reported = false;
+         if (!reported) {
+             ensure_full_logits(T, true);
+             std::vector<float> h((size_t) T * (size_t) n_vocab_);
+             cudaMemcpy(h.data(), head_logits_, h.size() * 4, cudaMemcpyDeviceToHost);

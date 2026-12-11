@@ -1251,6 +1251,37 @@ MLX 那个结构对不上、ISTA 只给 4 位）。**8 位就是上限。**
 
 ---
 
+## 22. MTP 草稿层：前向对齐、链式微调 +4.2%、软蒸馏证伪（2026-12-11）
+
+这一轮先把「训练用的 MTP 前向」和引擎真正跑的那层逐段对齐，再在正确的前向上做链式微调，最后用引擎导出的
+真值 top-20 把软蒸馏量到底。
+
+**前向对齐：4/4 轮 argmax 与引擎 draft 相同**（此前 7/7 mismatch）。根因三条读取错误 + 一条结构误解：
+① head 不是 pack 里 tied 的 bf16 `token_embd`，而是 GGUF 的 `output.weight` = **Q6_K**（用错时 logits 相关只有 0.08）；
+② rope 是 **NEOX 前 64 维**、`freq_base=1e7`、位置 = cell 序号；③ `q_norm` 只在 head_dim=256 内做，
+gate 取未归一化的后半；④ attention 是**草稿层自己 K/V 的全窗口稠密注意力**（`draft_kv` 为每个 prompt cell 填 K/V）。
+
+**训练链路一个静默 bug**：`replace("_", ".")` 反查张量名失败，`ft500`/`align2k`/`q6h2k` 三版「微调包」
+29 个 dense 张量里 28 个从未被训练（逐字节等于原值）。已修，并加了交付前自检 `diff_pack.py`。
+
+**链式微调**（chaintune 方法，冻结 256 专家、只训 53M）：离线四步全优 +1.1~1.8 点；
+线上 6 seed tok/step **2.36 → 2.46（+4.2%）**、decode **172.1 → 177.4 tok/s（+3.1%）**，接受率持平（噪声内）。
+增益落在后几步，已上线 `qwen4-rt-chain4b`。
+
+**软蒸馏证伪**：Python 复刻主模型输出路径只有 82% 覆盖，于是给引擎加了 `STRATA_MTP_TOPK` 导出真值 top-20
+（采样 token 落在自己 top-20 内 100%）。用真标签重训：CE 降 31%，但期望接受率 **−2.7 点**。
+温度 1.0 的 target 分布很平，对整条分布做 KL 会把草稿层一起压平。**这条路关闭。**
+
+**策略旋钮扫了没用**：`--lookup-chain 4` 与 `--spec-min-p 0.35` 各 18 轮，tok/step 2.44 / 2.42，
+都不如 base 的 2.53，且两轮之间方向翻转 → 纯噪声，配置不动。
+
+新增两个诊断钩子（旁路，不设环境变量不进分支）：`STRATA_MTP_TRACE`（9 段中间量）、
+`STRATA_MTP_TOPK`（每 cell 采样 token + top-20 + 残差）。
+
+详见 [docs/2026-12-11-mtp-forward-alignment.md](docs/2026-12-11-mtp-forward-alignment.md)。
+
+---
+
 ## 文档
 
 
@@ -1262,4 +1293,5 @@ MLX 那个结构对不上、ISTA 只给 4 位）。**8 位就是上限。**
 - [TTFT 与 Swift Flash-Next 重编](docs/2026-12-10-ttft-and-swift-flashnext.md)
 
 - [验证工具说明](bench/README-validation.md) — 四个 harness：`wpe_ab.py` / `kld_downiq.py` / `speccheck.py` / `mtp_vs_df2.py`
+- [MTP 草稿层：前向对齐、链式微调、软蒸馏定案](docs/2026-12-11-mtp-forward-alignment.md) — 4/4 轮 argmax 对齐；链式 +4.2% tok/step；软蒸馏与策略旋钮双双证伪
 

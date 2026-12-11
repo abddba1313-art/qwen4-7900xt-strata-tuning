@@ -18,7 +18,7 @@
     "--prefill",
     "32000",
     "--mtp",
-    "D:\\StrataModels\\mtp\\qwen4-rt-q8-20261207",
+    "D:\\StrataModels\\mtp\\qwen4-rt-chain4b",
     "--spec",
     "4",
     "--vision",
