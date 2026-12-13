@@ -56,6 +56,24 @@
 
 > 47K 与 503K 的差异来自 KV 编码（k8v4 的 V 侧要 Hadamard 旋转 + q4_0 解包，int8 是码 + 每 64 值一个 fp16 scale，解包更便宜）。
 
+### 2026-12-13 复测：Swift-Qwen4-35B-A3B IQ3_S（512K 配置，干净启动）
+
+`--max-context 524288 --kv int8 --kv-resident 32768 --prefill 32000`、MTP spec 4、engram Q8_0，五档全部 `cache_n=0`（真 prefill，无前缀命中）：
+
+| prompt tokens | prefill | decode | KV 流命中率 |
+|---:|---:|---:|---:|
+| 15,327 | 4,487.9 tok/s | 158.7 tok/s | 88.9% |
+| 45,323 | **4,588.1 tok/s** | 157.3 tok/s | 86.3% |
+| 45,366（二轮） | 4,562.5 tok/s | 158.8 tok/s | 85.4% |
+| 126,601 | 4,472.5 tok/s | 151.7 tok/s | 83.7% |
+| 253,903 | 4,108.9 tok/s | 152.9 tok/s | 80.2% |
+
+**同一台机器、同一个服务，疲劳后掉 36%**：08:24 那一轮的 48,115 token 只有 3,373 / 3,359（还有一次 1,667），日志是
+`KV streaming: 88.18% of 256770 block reads hit VRAM, 122.2 MiB read from RAM` —— 跑过 512K 配置的长会话之后，
+KV 增长挤走了专家缓存，块也不会归还（`q4_kv_elastic.cu` 在 HIP 上 `shrink` 直接 return）。
+
+所以报数字必须带两个状态位：**引擎启动了多久、之前跑过多长的上下文**。干净启动 = 4.1–4.6K @ 16K–256K；疲劳后 = 3.4K 以下。
+
 
 
 
