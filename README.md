@@ -1334,3 +1334,12 @@ floor 1,645 MiB → 首个请求只剩 ~0.2 GiB，低于 1 GiB 保留线，于�
 - [验证工具说明](bench/README-validation.md) — 四个 harness：`wpe_ab.py` / `kld_downiq.py` / `speccheck.py` / `mtp_vs_df2.py`
 - [MTP 草稿层：前向对齐、链式微调、软蒸馏定案](docs/2026-12-11-mtp-forward-alignment.md) — 4/4 轮 argmax 对齐；链式 +4.2% tok/step；软蒸馏与策略旋钮双双证伪
 - [别人的 7900 XTX 跑 Balanced 只有 5–7 tok/s：elastic KV 吃专家前缀](README.md#别人的-7900-xtx-跑-balanced-只有-57-toksielastic-kv-吃掉专家前缀2026-12-13-上游诊断)
+
+---
+
+## 同作者的其他仓库
+
+- **[qwen4-7900xt-strata-tuning](https://github.com/abddba1313-art/qwen4-7900xt-strata-tuning)** — 单张 RX 7900 XT 上跑 Qwen4-35B-A3B 的 Strata 全记录：**4,733 tok/s @47K prefill**、178.9 tok/s decode、逐核 golden test，20 节踩坑与回滚
+- **[longctx-proxy](https://github.com/abddba1313-art/longctx-proxy)** — 长上下文任务监测：先量出模型到底记得多少，压缩排第二
+- **[ImeBridge](https://github.com/abddba1313-art/ImeBridge)** — Windows 离线输入翻译桥，单 exe + GGUF，不要 Ollama
+- **[Strata-1](https://github.com/abddba1313-art/Strata-1)** — Qwen3.8-Flash-Next 一键安装（Windows / Linux），本地 OpenAI / Anthropic 端点
