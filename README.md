@@ -1285,6 +1285,39 @@ gate 取未归一化的后半；④ attention 是**草稿层自己 K/V 的全窗
 
 ---
 
+## 别人的 7900 XTX 跑 Balanced 只有 5–7 tok/s：elastic KV 吃掉专家前缀（2026-12-13 上游诊断）
+
+上游 #9571（4rcadiaN，RX 7900 XTX / Windows / Balanced，0.1.76）报 decode 5.3 tok/s（无 MTP）/ 7.5（MTP），
+专家 100% 在卡上；同卡同档 0.1.76 的 #9405 两次运行 **134.6 / 134.5 tok/s**。差别只有一个参数：`--vram-reserve 3000`。
+
+**机制**（`engine/src/q4lite/q4_kv_elastic.cu` @ `aa611eaf7274`，三条一起看才成立）：
+
+| 位置 | 行为 |
+|---|---|
+| `:16` `kDriverKeepBytes = 1 GiB` | KV 增长时愿意留给"空闲卡内存"的下限 |
+| `:78` `KvElastic::ensure()` → `:99` `src_->take(rest, h)` | 先从空闲卡内存拿，扣掉 1 GiB 后**不够的部分从专家前缀拿**，日志 `N chunks from free card memory, M taken from the experts` |
+| `:135` `shrink_to_initial()` 在 HIP 上提前 return（#7884） | 拿走的块**永不归还**，被挤走的专家永久留在 pinned RAM（`STRATA_Q4_ELASTIC_KEEP=0` 可恢复归还，但会撞 #7884 的 remap fault） |
+
+**算术**：18.20（专家）+ 2.77（trunk）+ 0.54（mixer arena）+ 0.64（MTP）= 22.15 GiB / 卡 23.98 GiB，
+floor 1,645 MiB → 首个请求只剩 ~0.2 GiB，低于 1 GiB 保留线，于是**每一次 KV 增长都从专家前缀取**。
+加载行 `experts: 10240 in VRAM ... 0 in pinned host memory` 是加载态；运行态要看 `usage tracking: ... now 0.0 %`。
+专家一旦流落 pinned RAM，每个 token 的路由专家都走 PCIe → 单 token ~190 ms，就是 5 tok/s。
+
+**为什么用户改的开关全无效**：`terminal/serve/qwen4_kind.py:479` 会把 `--vram-reserve-mib`、`--ple-io`、`--elastic`
+在起子进程前过滤掉；能透传的拼写是 `--vram-reserve 3000` 和 `--ple-io direct`（带空格）。
+
+**解药与代价**：`--vram-reserve 3000` 把 844 个专家（1.26 GiB）放到 pinned RAM，换回 130–140 tok/s；
+262,144 上下文在这张卡上仍不成立（int8 KV 2.58 GiB / q4_0 1.44 GiB）。0.1.79 有两个报告加了这个开关也只到 12–15 tok/s，
+与「上一版 Balanced 有 140」对不上 → 0.1.76 vs 0.1.79 同二进制对拍是下一步。
+
+**与本机无关的部分**：本机 0.1.73 生产 exe 日志里没有 `q4lite elastic:` 行，走的是 `--kv-resident 32768` 常驻池，
+不在这条悬崖上。日志里的 `packed S8 copies 0.00 GiB` 是 2 GiB 预留装不下时的回退（`q4_model.cu:304` / `q4_main.cpp:613`），
+只值 ~2.5%（`q4_model.cu:270`），不是 25 倍。
+
+已回复：#9571（完整机制）、#8136（同悬崖 8.8 tok/s 那份）。
+
+---
+
 ## 文档
 
 
@@ -1297,4 +1330,4 @@ gate 取未归一化的后半；④ attention 是**草稿层自己 K/V 的全窗
 
 - [验证工具说明](bench/README-validation.md) — 四个 harness：`wpe_ab.py` / `kld_downiq.py` / `speccheck.py` / `mtp_vs_df2.py`
 - [MTP 草稿层：前向对齐、链式微调、软蒸馏定案](docs/2026-12-11-mtp-forward-alignment.md) — 4/4 轮 argmax 对齐；链式 +4.2% tok/step；软蒸馏与策略旋钮双双证伪
-
+- [别人的 7900 XTX 跑 Balanced 只有 5–7 tok/s：elastic KV 吃专家前缀](README.md#别人的-7900-xtx-跑-balanced-只有-57-toksielastic-kv-吃掉专家前缀2026-12-13-上游诊断)
