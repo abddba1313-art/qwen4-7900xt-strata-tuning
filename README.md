@@ -8,6 +8,8 @@
 
 本机实测（Windows 11 + ROCm 10.2 wheel + Strata 0.1.73 q4_lite / PR #7774 树）：
 
+> 从上游 issue [Niko1221/Strata#9571](https://github.com/Niko1221/Strata/issues/9571#issuecomment-7669639503)（RX 7900 XTX 跑 Balanced 只有 5–7 tok/s）过来的话，直接看文末「别人的 7900 XTX 跑 Balanced 只有 5–7 tok/s」那节：机制在 `q4_kv_elastic.cu`、解药是 `--vram-reserve 3000`。
+
 
 
 ## 按长度分档的现役数字（本机 2026-12-11，`--kv int8` + DOWN_IQ + MTP spec 4 + clang 24）
