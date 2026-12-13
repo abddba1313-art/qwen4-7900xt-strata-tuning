@@ -1288,7 +1288,8 @@ gate 取未归一化的后半；④ attention 是**草稿层自己 K/V 的全窗
 ## 别人的 7900 XTX 跑 Balanced 只有 5–7 tok/s：elastic KV 吃掉专家前缀（2026-12-13 上游诊断）
 
 上游 #9571（4rcadiaN，RX 7900 XTX / Windows / Balanced，0.1.76）报 decode 5.3 tok/s（无 MTP）/ 7.5（MTP），
-专家 100% 在卡上；同卡同档 0.1.76 的 #9405 两次运行 **134.6 / 134.5 tok/s**。差别只有一个参数：`--vram-reserve 3000`。
+专家 100% 在卡上；同卡同档 0.1.76 的 #9405 两次运行 **134.6 / 134.5 tok/s**，启动时为 `--vram-reserve 3000 --ram-reserve-mib 6324`、pictures off。
+真正立论的是他自己在同一台机器上的 A/B：同一 preset 把 reserve 留在引擎地板 1,645 MiB，decode 掉到 **15.5 tok/s**、整轮 6m32s（对照 1m31s）。
 
 **机制**（`engine/src/q4lite/q4_kv_elastic.cu` @ `aa611eaf7274`，三条一起看才成立）：
 
