@@ -1368,6 +1368,18 @@ floor 1,645 MiB → 首个请求只剩 ~0.2 GiB，低于 1 GiB 保留线，于�
 
 ---
 
+---
+
+## 上游讨论（Strata 上游 issue / PR 里的回帖）
+
+- [#8136](https://github.com/Niko1221/Strata/issues/8136#issuecomment-7669641711) — Balanced `.strata` 8.8 tok/s 的 elastic-KV 专家前缀机制
+- [#9571](https://github.com/Niko1221/Strata/issues/9571#issuecomment-7669639503) — 同悬崖的诊断 + 0.1.76 vs 0.1.79 对拍设计
+- [#9405](https://github.com/Niko1221/Strata/issues/9405#issuecomment-7669953118) — 同卡同档 134 tok/s 的对照数据
+- [PR #6813](https://github.com/Niko1221/Strata/pull/6813) — prefill 批事件补丁（+22.3% at 47K）； [PR #6862](https://github.com/Niko1221/Strata/pull/6862) — 对应 bench-results
+- [#5785](https://github.com/Niko1221/Strata/issues/5785) — longctx-proxy 介绍； [#2725](https://github.com/Niko1221/Strata/issues/2725) — RX 7900 XT (Windows HIP) 社区基准
+
+---
+
 ## 同作者的其他仓库
 
 - **[qwen4-7900xt-strata-tuning](https://github.com/abddba1313-art/qwen4-7900xt-strata-tuning)** — 单张 RX 7900 XT 上跑 Qwen4-35B-A3B 的 Strata 全记录：**4,733 tok/s @47K prefill**、178.9 tok/s decode、逐核 golden test，20 节踩坑与回滚
