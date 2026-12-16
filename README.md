@@ -1356,6 +1356,27 @@ floor 1,645 MiB → 首个请求只剩 ~0.2 GiB，低于 1 GiB 保留线，于�
 
 已回复：#9571（完整机制）、#8136（同悬崖 8.8 tok/s 那份）。
 
+## 2026-12-16 上午：hc 内核准入、MTP 草稿头瘦身、三条负结果
+
+（12-16 上半天；完整数据见 docs 三篇和本仓库 patches/0019。）
+
+**上线 / 落地：**
+
+- **hc up 核 `Q32_THREADS` 512→1024**（`fused_gr.cu` 的 `gr_up_q8_q32_kernel`）：bench up 16.4→12.9 µs（**−21%**，逐位一致 0 differing，T=1..6）；引擎 hc up 1.04→0.95 ms、hc 总 2.09→2.00 ms/窗口；端到端 decode 约 1~2%（噪声内，归一化 steps/s +3.1%、p≈0.07）。补丁 `patches/0019-hc-up-q32-1024-and-q8-align.diff`。
+- **`--mtp-draft-vocab`（106,299 词）+ `--mtp-q4 head`**：重加权窗口 14.33→13.17 ms（**−8.1%**，等接受率 ≈ +8.8% decode）；只加 vocab −6.5%，q4all 13.17 同 q4head。已进生产 config。
+- **`STRATA_HC_Q8_ALIGN=1`**（默认关）：hc Q8_0 对齐重排逐位一致但无提速（down 9.7→9.5 / up 16.8→16.8）→ 16-bit 非对齐加载不是瓶颈，hc 只有 173 GB/s 是 block 重读。
+
+**负结果（别试）：**
+
+- `STRATA_RDNA_KQ_ALL=1`：窗口全劣（T3/T4 +1~2%），acc 70.3→67.2% → 净 −2.4%。
+- 上游 PR #9686（`STRATA_HIP_MMVQ_IL=1`）：窗口 **+2.35%（慢）** → 否决。
+- 上游 PR #9510（`STRATA_HIP_WAVE32_KERNELS`）：窗口 −0.74%（≈ +0.75% decode），太小 → 不采纳。
+- swift-1.5-iq3xxs 核查：gfx11 默认 25 exact + 11 matrix-core 已全开；gate/up 已走 `expdec_gu_kernel`，down 20/42 走通用核（`STRATA_EXPDEC_DOWN=1` 可试未测）；草稿词表子集已在用。
+
+文档：`docs/2026-12-16-hc-q8-align-and-up1024.md`、`docs/2026-12-16-mtp-draft-vocab-q4-head.md`、`docs/2026-12-16-kq-all-and-wave32-prs.md`；
+bench：`bench/{hc1024_ab,hc_profile,kq_all_ab,mtp_slim_ab,mtp_slim_smoke,w32_mmvq_ab,expdec2048c_ab,expdec2048dr_ab,expdec2048_smoke,expdec2048d_smoke}.py`；
+结果：`docs/logs/{mtp_slim_ab,ed2048c_ab,ed2048dr_ab}.out`。
+
 ## 2026-12-16 这一轮：`QSA_ROWS` + `WMMA` 注意力（47K prefill 4,051 → 4,856 tok/s，+19.9%）
 
 上一轮生产配置（`--kv int8` + DOWN_IQ + MTP spec 4 + `--mtp-draft-vocab 106,299` + `--mtp-q4 head`，exe md5 `5779d653…`）上，三组只改 env 的 A/B；两个上线，三个否。
