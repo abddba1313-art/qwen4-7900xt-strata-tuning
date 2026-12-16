@@ -56,6 +56,8 @@
 
 > 47K 与 503K 的差异来自 KV 编码（k8v4 的 V 侧要 Hadamard 旋转 + q4_0 解包，int8 是码 + 每 64 值一个 fp16 scale，解包更便宜）。
 
+> **2026-12-16 又加了两个 env 开关（已上线）**：`STRATA_QSA_ROWS=1`（decode 窗口 −1.32%，exact）与 `STRATA_HIP_WMMA=1`（47K prefill 4,051→4,856 tok/s，+19.9%；decode/接受率不变）。详见文末「2026-12-16 这一轮」。
+
 ### 2026-12-13 复测：Swift-Qwen4-35B-A3B IQ3_S（512K 配置，干净启动）
 
 `--max-context 524288 --kv int8 --kv-resident 32768 --prefill 32000`、MTP spec 4、engram Q8_0，五档全部 `cache_n=0`（真 prefill，无前缀命中）：
@@ -1349,6 +1351,46 @@ floor 1,645 MiB → 首个请求只剩 ~0.2 GiB，低于 1 GiB 保留线，于�
 只值 ~2.5%（`q4_model.cu:270`），不是 25 倍。
 
 已回复：#9571（完整机制）、#8136（同悬崖 8.8 tok/s 那份）。
+
+## 2026-12-16 这一轮：`QSA_ROWS` + `WMMA` 注意力（47K prefill 4,051 → 4,856 tok/s，+19.9%）
+
+上一轮生产配置（`--kv int8` + DOWN_IQ + MTP spec 4 + `--mtp-draft-vocab 106,299` + `--mtp-q4 head`，exe md5 `5779d653…`）上，三组只改 env 的 A/B；两个上线，三个否。
+口径：生产 uncensored 配置副本（只换 env / port 8097）、同 exe、6 seeds × 2 轮（r0 正序 / r1 倒序）、temp 1.0、47K real_zh；trace 每窗 ms 按 T 分类、按 base 的 T 分布重加权；tok/s 受接受率噪声主导，不作判据。
+
+### ① `STRATA_QSA_ROWS=1`（exact，decode QSA block scorer 用 register 核）→ 已上线
+
+- 来源 ddk103/strata-ddkRDNA3（0.1.49.1 fork）：+3.9%；0.1.73 里该开关只在 `nv_defaults.cpp` 给 NVIDIA 默认开，gfx1100 没开。
+- 窗口 ms：**12.628 → 12.470（−1.32%）**；r0 12.632→12.481 / r1 12.626→12.458 两轮同向；T1 10.376→10.097 / T2 11.521→11.438 / T3 12.375→12.208 / T4 13.788→13.607。
+- acc 59.3% vs 59.9%、配对 steps/s +0.06%（接受率不变）；prefill 4047 vs 4040 不变。只作用于 nq≤4 的 verify 窗口（T5/6 仍走原 multi 核）。
+
+### ② `STRATA_HIP_WMMA=1`（QSA prompt attention 走 RDNA3 矩阵核，非 exact）→ 已上线
+
+| 臂 | prefill tok/s | 配对 pp diff | 重加权窗口 ms | Δ窗口 | acc | 配对 steps/s |
+|---|---:|---:|---:|---:|---:|---:|
+| base | 4051 (4012~4086) | — | 12.550 | — | 60.8% | — |
+| **wmma** | **4856 (4810~4883)** | **+19.87%** | 12.532 | −0.15% | 61.2% | +0.14% |
+| fastdec (`HIP_FAST_DEC=1`) | 4044 (4015~4073) | −0.18% | 12.485 | −0.52%（只 r0，r1=0） | 61.4% | +0.69% |
+| wmmagemm (`WMMA_GEMM=1`) | 3888 (3857~3903) | −4.04% | 12.533 | −0.14% | 60.6% | +1.59% |
+
+- wmma 两轮同向（pp r0 4818~4883 / r1 4810~4880）；窗口平；acc 60.8→61.2%（12 对无塌方）。
+- 非 exact（R9700 KL 0.0003）：按「prefill 算术改动必须过端到端接受率验证」的规矩，12 对 acc 持平通过（未跑 KLD）。
+- **为什么以前判过它**：12-09 §61 时 HIP 上没这核（CUDA `mma.sync` → `__trap()` → 回退 FP32，只有一行日志）；§62 时它只收 int8 K+V，被 `--kv k8v4` 挡住；§76（k8v4 + 0004 q4v 补丁）只有 3 seeds × 1 轮，基准 seed11 的 84.7% 接受率是异常高样本、WMMA 只在 seed11 崩（44.1%），另两个 seed 持平/小升 → 均值 −11.9%，被误判「与接受率不兼容」。本轮 12 对复测 acc 无差；期间 KV 换 int8（§86）、草稿换 chain4b（12-11）+ vocab/q4 head（12-16），旧对照环境也不同了。
+- 已上线（env `"STRATA_HIP_WMMA": "1"`，备份 `.bak-pre-wmma`）；冒烟 ready 10 s、日志出现 `STRATA_HIP_WMMA: the prompt attention on matrix cores on (gfx1100)`、短答 185.8 tok/s（drafts 68/119）、无报错无残留。
+
+### 同轮负结果（别再试）
+
+- `STRATA_HIP_FAST_DEC=1`：pp −0.18%、窗口 −0.52% 只 r0 有 → 噪声，不加。
+- `STRATA_WMMA_GEMM=1`：prefill 4051→3888（−4.04%）→ 否（现役 hipBLASLt 64 行表更快）。
+- `STRATA_PREFILL_RING` 128/192/256/384：pp −0.47%/+0.87%/−0.32%/−2.70%，窗口 +0.49~+2.04% 全差 → 否。
+
+### 顺手查的（别花时间）
+
+- 同参数 clang 资源报告扫热核 VGPR spill：fused_gr（T1–5 的 gr_down_q8_fast）、qsa_decode_attn、native_mmvq、verify_kernels、qsa_prompt_attn、native_bf16 全 0 spill；只有 T≥6 的 gr_down、iq_kernels 2 个实例、qsa_select 的 `block_topk_reg_kernel`（1 个实例）、rdna_gr_up 有 spill。
+- 上游 q4_lite #9012（int8 KV attention 去 fp8 分支，256 VGPR/571 spill → 107/0，+2~5%）在 0.1.73 不适用：本树无 `STRATA_KV_FP8`，`attn_chunk_kernel<1,true>` 本就 0 spill。
+
+文件：`docs/2026-12-16-qsa-rows-and-wmma.md`、`bench/qsa_rows_ab.py`、`bench/wmma_ab.py`、`bench/ring_ab.py`；`config/strata-qwen4-gsq-iq3xxs-512k-uncensored.json` 已更新。
+
+---
 
 ---
 
