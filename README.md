@@ -1388,6 +1388,11 @@ floor 1,645 MiB → 首个请求只剩 ~0.2 GiB，低于 1 GiB 保留线，于�
 - 同参数 clang 资源报告扫热核 VGPR spill：fused_gr（T1–5 的 gr_down_q8_fast）、qsa_decode_attn、native_mmvq、verify_kernels、qsa_prompt_attn、native_bf16 全 0 spill；只有 T≥6 的 gr_down、iq_kernels 2 个实例、qsa_select 的 `block_topk_reg_kernel`（1 个实例）、rdna_gr_up 有 spill。
 - 上游 q4_lite #9012（int8 KV attention 去 fp8 分支，256 VGPR/571 spill → 107/0，+2~5%）在 0.1.73 不适用：本树无 `STRATA_KV_FP8`，`attn_chunk_kernel<1,true>` 本就 0 spill。
 
+### 顺带：两个 swift 档
+
+- **swift-qwen4-q6k（512K 原生，同一个 qwen4 exe）**：同口径 A/B base pp 3761 / qsa 3760 / wmma 4465（**+18.72%**）；窗口 27.292 → qsa 26.982（−1.14%）/ wmma 27.088（−0.75%）；acc 67.5→72.9→71.4%（无掉点）→ 已同样上线 `HIP_WMMA=1` + `QSA_ROWS=1`（`.bak-pre-wmma`）。
+- **swift-1.5-iq3_xxs（380K，flashnext exe）**：env 未设 HIP_WMMA → gfx11 默认集本来就开（11 个 matrix-core 开关 + WMMA 日志行）；QSA_ROWS 测了 −0.36% 噪声 → 不改。
+
 文件：`docs/2026-12-16-qsa-rows-and-wmma.md`、`bench/qsa_rows_ab.py`、`bench/wmma_ab.py`、`bench/ring_ab.py`；`config/strata-qwen4-gsq-iq3xxs-512k-uncensored.json` 已更新。
 
 ---
