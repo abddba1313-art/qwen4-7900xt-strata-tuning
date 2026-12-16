@@ -1373,7 +1373,7 @@ floor 1,645 MiB → 首个请求只剩 ~0.2 GiB，低于 1 GiB 保留线，于�
 - 上游 PR #9510（`STRATA_HIP_WAVE32_KERNELS`）：窗口 −0.74%（≈ +0.75% decode），太小 → 不采纳。
 - swift-1.5-iq3xxs 核查：gfx11 默认 25 exact + 11 matrix-core 已全开；gate/up 已走 `expdec_gu_kernel`，down 20/42 走通用核（`STRATA_EXPDEC_DOWN=1` 可试未测）；草稿词表子集已在用。
 
-文档：`docs/2026-12-16-hc-q8-align-and-up1024.md`、`docs/2026-12-16-mtp-draft-vocab-q4-head.md`、`docs/2026-12-16-kq-all-and-wave32-prs.md`；
+文档：`docs/2026-12-16-hc-q8-align-and-up1024.md`、`docs/2026-12-16-mtp-draft-vocab-q4-head.md`、`docs/2026-12-16-kq-all-and-wave32-prs.md`（每篇文末有「详细原理（补）」：公式/核结构/为什么快或慢）；
 bench：`bench/{hc1024_ab,hc_profile,kq_all_ab,mtp_slim_ab,mtp_slim_smoke,w32_mmvq_ab,expdec2048c_ab,expdec2048dr_ab,expdec2048_smoke,expdec2048d_smoke}.py`；
 结果：`docs/logs/{mtp_slim_ab,ed2048c_ab,ed2048dr_ab}.out`。
 
