@@ -1,0 +1,464 @@
+Subject: hc (verify Q8 read) kernels: Q32_THREADS 512->1024 + loR hoist + STRATA_HC_Q8_ALIGN repack (+ untested STRATA_HC_XS_SHARE)
+
+2026-12-16. Self-made / modified decode-side kernels for the hc Q8_0 read in the verify window
+(q4_lite geometry 2048 / hc 4 / hc_lr 256). Results on RX 7900 XT (gfx1100, Windows HIP):
+  - Q32_THREADS 512->1024 in gr_up_q8_q32_kernel: bench up 16.4 -> 12.9 us (-21%), read 26.3 -> 22.2 us,
+    bitwise identical (0 differing, T=1..6); engine hc up 1.04 -> 0.95 ms, hc total 2.09 -> 2.00 ms/window.
+    End-to-end decode +1~2% (inside the +-8..10% decode noise; steps/s +3.1%, p~0.07).
+  - STRATA_HC_Q8_ALIGN (default off): repacked [half d x nb][int8 qs x nb*32] copy of the hc Q8_0 weights;
+    bitwise identical, NO speed change (down 9.7 -> 9.5, up 16.8 -> 16.8 us) -> the 16-bit loads were not the limit.
+  - STRATA_HC_XS_SHARE (default off, NOT benchmarked): precompute xs once (gr_q8_xs_pre_kernel).
+  - fused_gr_bench.cpp: take the shape from kCompiledGeometry (was hard-coded Flash-Next 2560/320), add the
+    aligned (q=2) and xs (q=3) arms and the bitwise comparison.
+
+The verify.cpp / verify.hpp pieces below are ONLY the hc hunks (stripped of unrelated LUT-staging hunks).
+
+diff --git a/engine/include/strata/core/weights.hpp b/engine/include/strata/core/weights.hpp
+index 4ee1991..60f552a 100644
+--- a/engine/include/strata/core/weights.hpp
++++ b/engine/include/strata/core/weights.hpp
+@@ -100,6 +100,9 @@ struct WeightRef {
+     /// S23 experiment (STRATA_HC_Q8=1): a hyper-connection projection's Q8_0 bytes as the GGUF stores them, owned by
+     /// NativeDense, for the verify window's read (every other path keeps the pack's BF16 `data`)
+     const void* hc_q8 = nullptr;
++    /// STRATA_HC_Q8_ALIGN=1: the same Q8_0 weights repacked to the aligned layout [half d x nb][int8 qs x elems]
++    /// (owned by NativeDense; read by the verify read's gr_down_q8_fast_kernel / gr_up_q8_q32_kernel only)
++    const void* hc_q8_al = nullptr;
+     /// Plan v0.3 P1: false when the loader SKIPPED this tensor's canonical bytes because another form serves it
+     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
+     bool resident = true;
+diff --git a/engine/include/strata/kernels/fused_gr.hpp b/engine/include/strata/kernels/fused_gr.hpp
+index fb32021..4950bce 100644
+--- a/engine/include/strata/kernels/fused_gr.hpp
++++ b/engine/include/strata/kernels/fused_gr.hpp
+@@ -43,6 +43,14 @@ struct FusedGrArgs {
+     const uint8_t* q8_down = nullptr;  ///< Q8_0 [hc_lr][hc*n_embd]
+     const uint8_t* q8_up = nullptr;    ///< Q8_0 [hc*n_embd][hc_lr]
+     const uint8_t* q8_inject = nullptr;///< Q8_0 [hc][hc*n_embd]
++    /// STRATA_HC_Q8_ALIGN: the same tensors repacked [half d x nb][int8 qs x elems] (qs 4-byte aligned); the
++    /// verify read's fast down / 32-column up kernels read these when set, every other path keeps the block layout
++    const uint8_t* q8_down_al = nullptr;
++    const uint8_t* q8_up_al = nullptr;
++    const uint8_t* q8_inject_al = nullptr;
++    /// STRATA_HC_XS_SHARE: [T][hc*n_embd] global workspace; when set the q8 read precomputes the normalized input
++    /// once (gr_q8_xs_pre_kernel) and the fast down kernel reads it instead of staging the chunk in every block
++    float* xs_g = nullptr;
+     /// S26 STRATA_QFUSE=1 (fused_gr_read_multi, the default and Q8_0 reads): also write `mixed`'s q8_1 image here (the
+     /// bytes native_quantize_q8_1 would write); q8_cnt = n_embd / 32 zeroed counters owned by the caller (token 0's)
+     uint8_t* q8_mixed = nullptr;
+diff --git a/engine/src/core/native_dense.cpp b/engine/src/core/native_dense.cpp
+index 2479c21..38f401f 100644
+--- a/engine/src/core/native_dense.cpp
++++ b/engine/src/core/native_dense.cpp
+@@ -108,6 +108,19 @@ bool hc_q8_inject_env() {
+     static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8_INJECT"); return v && v[0] == '1'; }();
+     return on;
+ }
++// STRATA_HC_Q8_ALIGN=1: an aligned copy of a hc Q8_0 tensor: [half d x nb][int8 qs x nb*32] (the fast verify kernels)
++bool hc_q8_align_env() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8_ALIGN"); return v != nullptr && v[0] == '1'; }();
++    return on;
++}
++std::vector<uint8_t> hc_q8_align_of(const uint8_t* src, size_t nb) {
++    std::vector<uint8_t> out(nb * 34);
++    for (size_t b = 0; b < nb; ++b) {
++        std::memcpy(out.data() + 2 * b, src + 34 * b, 2);
++        std::memcpy(out.data() + 2 * nb + 32 * b, src + 34 * b + 2, 32);
++    }
++    return out;
++}
+ bool hc_q8_name(const std::string& name) {
+     if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;   // S25: the final mixer too
+     if (name.rfind("blk.", 0) != 0) return false;
+@@ -570,6 +583,17 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                     hc_q8_bytes += bytes;
+                     allocated += alloc_bytes(bytes);
+                     strata::core::manifest::instance().tensors("dense_hc_q8_copy", f32_inject ? "F32->Q8_0" : "Q8_0", 1, bytes);
++                    if (hc_q8_align_env()) {   // STRATA_HC_Q8_ALIGN: + half d x nb, qs x nb*32 (the fast verify kernels' layout)
++                        const uint8_t* srcb = f32_inject ? q8.data() : (const uint8_t*) gguf.tensor_data(tensor);
++                        std::vector<uint8_t> al = hc_q8_align_of(srcb, (size_t) bytes / 34);
++                        void* pal = nullptr;
++                        if (cudaMalloc(&pal, bytes) != cudaSuccess || cudaMemcpy(pal, al.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
++                            err = "native dense (STRATA_HC_Q8_ALIGN) upload " + tensor.name; return false;
++                        }
++                        ref.hc_q8_al = pal;
++                        weights_.push_back(pal);
++                        allocated += alloc_bytes(bytes);
++                    }
+                 }
+         }
+         if (hc_q8_env()) {
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index dcc1473..5ac6b43 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -664,7 +664,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
+ // 143-amdk (STRATA_QFUSE_HC): gr_up_multi_kernel with 32 columns a block (512 threads, 80 blocks, the same 8 rows a warp), so a block owns a whole
+ // q8_1 group of `mixed` and writes its image itself.  STRATA_QFUSE's version (16 columns a block) needs a counter, two fences and a last block
+ // to finish the group; this one needs none.  Every row's math is gr_up_multi_kernel's.  Needs q8_mixed set for every token.
+-constexpr int Q32_COLS = 32, Q32_THREADS = 512, Q32_WARPS = Q32_THREADS / 32, Q32_BLOCKS = N / Q32_COLS;
++constexpr int Q32_COLS = 32, Q32_THREADS = 1024, Q32_WARPS = Q32_THREADS / 32, Q32_BLOCKS = N / Q32_COLS;
+ template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
+ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q32_kernel(GrMulti m) {
+     __shared__ __align__(16) float lo[MAX_T][LR];
+@@ -2421,12 +2421,21 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
+             const int r = warp + (qq0 + gg) * Q32_WARPS;
+             const int c = r / Q32_COLS, dd = r - c * Q32_COLS, i = c * N + d0 + dd;
+             const uint8_t* row = m.a[0].q8_up + (size_t) i * (LR / 32) * Q8B;
++            const uint8_t* q8u_al = m.a[0].q8_up_al;   // STRATA_HC_Q8_ALIGN: [half d x nb][int8 qs x elems]
+ #pragma unroll
+             for (int s = 0; s < Q8_UPS; ++s) {   // lane: values 4 lane + 128 s (the third step: lanes 0-15)
+                 const int v = 4 * lane + 128 * s;
+                 if (v < LR) {
+-                    const uint8_t* blk = row + (v >> 5) * Q8B;
+-                    w[bf][gg][s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
++                    if (q8u_al != nullptr) {
++                        const size_t nbu = (size_t) D * (LR / 32);
++                        const __half* dS = reinterpret_cast<const __half*>(q8u_al);
++                        const uint8_t* qS = q8u_al + nbu * 2;
++                        w[bf][gg][s] = q8_four(*reinterpret_cast<const uint32_t*>(qS + (size_t) i * LR + v),
++                                               __half2float(dS[(size_t) i * (LR / 32) + (v >> 5)]));
++                    } else {
++                        const uint8_t* blk = row + (v >> 5) * Q8B;
++                        w[bf][gg][s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
++                    }
+                 } else {
+                     w[bf][gg][s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                 }
+@@ -2471,6 +2480,15 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
+         }
+     }
+     __syncthreads();
++    // hoist: the row loop re-read the same lo[k][v] from shared memory for every one of the warp's rows
++    float4 loR[T][Q8_UPS];
++#pragma unroll
++    for (int k = 0; k < T; ++k)
++#pragma unroll
++        for (int s = 0; s < Q8_UPS; ++s) {
++            const int v = 4 * lane + 128 * s;
++            loR[k][s] = v < LR ? *reinterpret_cast<const float4*>(&lo[k][v]) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        }
+ #pragma unroll
+     for (int sg = 0; sg < NG; ++sg) {
+         const int bf = 0;
+@@ -2488,7 +2506,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
+                 for (int s = 0; s < Q8_UPS; ++s) {
+                     const int v = 4 * lane + 128 * s;
+                     if (v < LR) {
+-                        const float4 x = *reinterpret_cast<const float4*>(&lo[k][v]);
++                        const float4 x = loR[k][s];
+                         acc = fmaf(w[bf][gg][s].x, x.x, acc); acc = fmaf(w[bf][gg][s].y, x.y, acc);
+                         acc = fmaf(w[bf][gg][s].z, x.z, acc); acc = fmaf(w[bf][gg][s].w, x.w, acc);
+                     }
+@@ -2542,6 +2560,61 @@ using s26ts::tsum_token;
+ using s26ts::tsum_lane;
+ using s26ts::pow2_ceil;
+ // gr_down_q8_kernel / gr_up_q8_kernel with every per-token warp sum done as one transposed butterfly per row (tsum)
++// STRATA_HC_XS_SHARE: the normalized input (R' * w_norm) and its sums of squares once for the whole read.  The
++// down kernel's row-group blocks each staged the same Q8_KC chunk from R / w_norm / bo; this kernel does it once
++// (bitwise the staging below: same loads, same order, same tsum reduction) and writes xs[T][D] + ssg.
++template <int T>
++__global__ void __launch_bounds__(THREADS) gr_q8_xs_pre_kernel(GrMulti m, float* __restrict__ xsG, float* __restrict__ ssg) {
++    constexpr int P = pow2_ceil(T);
++    __shared__ float red[WARPS][T];
++    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
++    const int kc = blockIdx.x, c = kc / Q8_CPS;
++    const int tk = tsum_token<P>(lane);
++    const bool owner = lane == tsum_lane<P>(tk) && tk < T;
++    float ssp[P];
++#pragma unroll
++    for (int k = 0; k < P; ++k) ssp[k] = 0.0f;
++    static_assert(Q8_KC / 4 <= THREADS, "one staging chunk a thread");
++    if (t < Q8_KC / 4) {
++        const int col = kc * Q8_KC + 4 * t;
++        float4 rr[T], bb[T], gn[T];
++        float gwk[T];
++#pragma unroll
++        for (int k = 0; k < T; ++k) {
++            const FusedGrArgs& a = m.a[k];
++            rr[k] = *reinterpret_cast<const float4*>(a.R + col);
++            gn[k] = *reinterpret_cast<const float4*>(a.w_norm + col);
++            gwk[k] = 0.0f;
++            if (a.apply) {
++                bb[k] = *reinterpret_cast<const float4*>(a.bo_prev + (col - c * N));
++                gwk[k] = 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC);
++            }
++        }
++#pragma unroll
++        for (int k = 0; k < T; ++k) {
++            float4 r = rr[k];
++            if (m.a[k].apply) {
++                const float4 b = bb[k];
++                r.x = fmaf(b.x, gwk[k], r.x); r.y = fmaf(b.y, gwk[k], r.y);
++                r.z = fmaf(b.z, gwk[k], r.z); r.w = fmaf(b.w, gwk[k], r.w);
++            }
++            const float4 g = gn[k];
++            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
++            *reinterpret_cast<float4*>(xsG + (size_t) k * D + col) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
++        }
++    }
++    {
++        const float v = tsum<P>(ssp, lane);
++        if (owner) red[warp][tk] = v;
++    }
++    __syncthreads();
++    if (t < T) {
++        float s = 0.0f;
++        for (int w = 0; w < WARPS; ++w) s += red[w][t];
++        ssg[t * Q8_NKC + kc] = s;
++    }
++}
++
+ template <int T, int RPW = Q8_RPW, bool PFS = false>
+ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+     constexpr int P = pow2_ceil(T);
+@@ -2555,14 +2628,27 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
+     const int nrows = inj ? (((m.a[0].q8_inject != nullptr || m.a[0].w_inject != nullptr) && warp < HC) ? 1 : 0) : RPW;
+     const int row0 = inj ? warp : (rg * WARPS + warp) * RPW;
+     const uint8_t* wb = inj ? m.a[0].q8_inject : m.a[0].q8_down;
++    const uint8_t* wb_al = inj ? m.a[0].q8_inject_al : m.a[0].q8_down_al;   // STRATA_HC_Q8_ALIGN: [half d x nb][int8 qs x elems]
+     const int sub = lane & 7, bl = lane >> 3;
+     const int tk = tsum_token<P>(lane);
+     const bool owner = lane == tsum_lane<P>(tk) && tk < T;
++    const bool xsg = m.a[0].xs_g != nullptr;   // STRATA_HC_XS_SHARE: xs precomputed once (gr_q8_xs_pre_kernel)
+     uint32_t q[RPW][Q8_SPB];
+     float dq[RPW][Q8_SPB];
+ #pragma unroll
+     for (int r = 0; r < RPW; ++r) {
+         if (r >= nrows || inj_bf16) break;
++        if (wb_al != nullptr) {
++            const size_t nbd = (size_t) (inj ? HC : LR) * (D / 32);
++            const __half* dS = reinterpret_cast<const __half*>(wb_al);
++            const uint8_t* qrow = wb_al + nbd * 2 + (size_t) (row0 + r) * D + (size_t) kc * Q8_KC;
++            const size_t drow = (size_t) (row0 + r) * (D / 32) + (size_t) kc * (Q8_KC / 32);
++#pragma unroll
++            for (int s = 0; s < Q8_SPB; ++s) {
++                dq[r][s] = __half2float(dS[drow + (4 * s + bl)]);
++                q[r][s] = *reinterpret_cast<const uint32_t*>(qrow + (size_t) (4 * s + bl) * 32 + 4 * sub);
++            }
++        } else {
+         const uint8_t* row = wb + (size_t) (row0 + r) * (D / 32) * Q8B + (size_t) kc * (Q8_KC / 32) * Q8B;
+ #pragma unroll
+         for (int s = 0; s < Q8_SPB; ++s) {
+@@ -2570,7 +2656,9 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
+             dq[r][s] = q8_half(q8_ld16(blk));
+             q[r][s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
+         }
++        }
+     }
++    if (!xsg) {
+     float ssp[P];
+ #pragma unroll
+     for (int k = 0; k < P; ++k) ssp[k] = 0.0f;
+@@ -2636,6 +2724,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
+         for (int w = 0; w < WARPS; ++w) s += red[w][t];
+         ssg[t * Q8_NKC + kc] = s;
+     }
++    }
+     if (nrows == 0) return;
+ #pragma unroll
+     for (int r = 0; r < RPW; ++r) {
+@@ -2656,7 +2745,8 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
+             }
+ #pragma unroll
+             for (int k = 0; k < T; ++k) {
+-                const float4 x = *reinterpret_cast<const float4*>(&xs[k][v]);
++                const float4 x = xsg ? *reinterpret_cast<const float4*>(m.a[0].xs_g + (size_t) k * D + (size_t) kc * Q8_KC + v)
++                                     : *reinterpret_cast<const float4*>(&xs[k][v]);
+                 acc[k] = fmaf(w.x, x.x, acc[k]); acc[k] = fmaf(w.y, x.y, acc[k]);
+                 acc[k] = fmaf(w.z, x.z, acc[k]); acc[k] = fmaf(w.w, x.w, acc[k]);
+             }
+@@ -4009,6 +4099,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
+     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
+     const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
+     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
++    if (ts && pfs && m.a[0].xs_g != nullptr) gr_q8_xs_pre_kernel<T><<<Q8_NKC, THREADS, 0, st>>>(m, m.a[0].xs_g, ssg);
+     if (ts && pfs) gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+     else if (ts) {
+ #if !defined(__HIPCC__)
+diff --git a/engine/src/kernels/fused_gr_bench.cpp b/engine/src/kernels/fused_gr_bench.cpp
+index 5211e3f..aadcf87 100644
+--- a/engine/src/kernels/fused_gr_bench.cpp
++++ b/engine/src/kernels/fused_gr_bench.cpp
+@@ -4,6 +4,7 @@
+ //     build/fused_gr_bench [iters] [T min] [T max] [cold sets]
+ // With "cold sets" > 1 it also times the read with the weights rotating over that many copies (a layer's weights are
+ // cold in the engine) and prints the per-stage split (norm / down / up) from the GPU stamps.
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/fused_gr.hpp"
+ #include "strata/kernels/verify_kernels.hpp"
+ 
+@@ -54,6 +55,17 @@ static std::vector<uint8_t> q8_0_of_bf16(const std::vector<uint16_t>& w, size_t
+     return out;
+ }
+ 
++// STRATA_HC_Q8_ALIGN: the aligned repack [half d x nb][int8 qs x nb*32] of a block-layout Q8_0 buffer
++static std::vector<uint8_t> to_aligned(const std::vector<uint8_t>& src) {
++    const size_t nb = src.size() / 34;
++    std::vector<uint8_t> out(nb * 34);
++    for (size_t b = 0; b < nb; ++b) {
++        std::memcpy(out.data() + 2 * b, src.data() + 34 * b, 2);
++        std::memcpy(out.data() + 2 * nb + 32 * b, src.data() + 34 * b + 2, 32);
++    }
++    return out;
++}
++
+ int main(int argc, char** argv) {
+     // the bench's contract is the default kernels' bitwise hashes; the split read (a default on a 12.0 card since 0.2.7) is another summation order
+ #if defined(_WIN32)
+@@ -65,7 +77,9 @@ int main(int argc, char** argv) {
+     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
+     const int t_lo = argc > 2 ? std::atoi(argv[2]) : 1, t_hi = argc > 3 ? std::atoi(argv[3]) : 6;
+     const int cold_sets = argc > 4 ? std::atoi(argv[4]) : 0;
+-    const int N = 2560, HC = 4, D = N * HC, LR = 320, TM = K::kFusedGrMaxT;
++    // q4_lite build: take the shape from the compiled geometry (was Flash-Next's 2560 / 4 / 320 literals)
++    const int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc,
++              D = N * HC, LR = (int) strata::core::kCompiledGeometry.hc_lr, TM = K::kFusedGrMaxT;
+     std::mt19937 rng(7);
+     std::normal_distribution<float> nd(0.f, 1.f);
+     auto fill = [&](std::vector<float>& v, float sc) { for (auto& x : v) x = sc * nd(rng); };
+@@ -154,11 +168,15 @@ int main(int argc, char** argv) {
+             }
+     {   // the Q8_0 read against the bf16 read: relative RMS error of lo / mixed / R / inject, and the q8_1 image against mixed
+         const std::vector<uint8_t> qd = q8_0_of_bf16(wd, D), qu = q8_0_of_bf16(wu, LR);
+-        uint8_t *dqd, *dqu, *dqm; unsigned* dcnt;
++        const std::vector<uint8_t> qda = to_aligned(qd), qua = to_aligned(qu);
++        uint8_t *dqd, *dqu, *dqm, *dqda, *dqua; unsigned* dcnt;
+         cudaMalloc((void**) &dqd, qd.size()); cudaMemcpy(dqd, qd.data(), qd.size(), cudaMemcpyHostToDevice);
+         cudaMalloc((void**) &dqu, qu.size()); cudaMemcpy(dqu, qu.data(), qu.size(), cudaMemcpyHostToDevice);
++        cudaMalloc((void**) &dqda, qda.size()); cudaMemcpy(dqda, qda.data(), qda.size(), cudaMemcpyHostToDevice);
++        cudaMalloc((void**) &dqua, qua.size()); cudaMemcpy(dqua, qua.data(), qua.size(), cudaMemcpyHostToDevice);
+         cudaMalloc((void**) &dqm, (size_t) TM * (N / 32) * 36); cudaMalloc((void**) &dcnt, (N / 32) * 4);
+         cudaMemset(dcnt, 0, (N / 32) * 4);
++        float* dxsg; cudaMalloc((void**) &dxsg, (size_t) TM * D * 4);   // STRATA_HC_XS_SHARE workspace
+         for (int T = t_lo; T <= t_hi; ++T) for (int apply = 0; apply < 2; ++apply) {
+             K::FusedGrArgs a[TM];
+             for (int t = 0; t < T; ++t) {
+@@ -168,11 +186,13 @@ int main(int argc, char** argv) {
+                 a[t].lo = dlo + (size_t) t * LR; a[t].rs = drs + (size_t) t * HC;
+                 a[t].inject_out = dio + (size_t) t * HC; a[t].mixed = dmix + (size_t) t * N;
+             }
+-            std::vector<float> o[2];
++            std::vector<float> o[4];
+             std::vector<uint8_t> img;
+-            for (int q = 0; q < 2; ++q) {
++            for (int q = 0; q < 4; ++q) {
+                 for (int t = 0; t < T; ++t) {
+                     a[t].q8_down = q ? dqd : nullptr; a[t].q8_up = q ? dqu : nullptr;
++                    a[t].q8_down_al = (q == 2) ? dqda : nullptr; a[t].q8_up_al = (q == 2) ? dqua : nullptr;
++                    a[t].xs_g = (q == 3) ? dxsg : nullptr;
+                     a[t].q8_mixed = (uint8_t*) dqm + (size_t) t * (N / 32) * 36; a[t].q8_cnt = dcnt;
+                 }
+                 cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice);
+@@ -194,7 +214,15 @@ int main(int argc, char** argv) {
+                 cudaMemcpy(p, dmix, (size_t) T * N * 4, cudaMemcpyDeviceToHost); p += (size_t) T * N;
+                 cudaMemcpy(p, dR, (size_t) T * D * 4, cudaMemcpyDeviceToHost); p += (size_t) T * D;
+                 cudaMemcpy(p, dio, (size_t) T * HC * 4, cudaMemcpyDeviceToHost);
+-                if (q) { img.resize((size_t) T * (N / 32) * 36); cudaMemcpy(img.data(), dqm, img.size(), cudaMemcpyDeviceToHost); }
++                if (q == 1) { img.resize((size_t) T * (N / 32) * 36); cudaMemcpy(img.data(), dqm, img.size(), cudaMemcpyDeviceToHost); }
++            }
++            if (o[2].size() != o[1].size() || std::memcmp(o[2].data(), o[1].data(), o[1].size() * 4) != 0) {
++                std::printf("Q8 aligned vs block T %d apply %d: DIFFERS\n", T, apply);
++                ++failures;
++            }
++            if (o[3].size() != o[1].size() || std::memcmp(o[3].data(), o[1].data(), o[1].size() * 4) != 0) {
++                std::printf("Q8 xs-share vs block T %d apply %d: DIFFERS\n", T, apply);
++                ++failures;
+             }
+             unsigned long long hq = 1469598103934665603ull;   // FNV-1a of the Q8 read's outputs and q8_1 image
+             for (size_t b = 0; b < o[1].size() * 4; ++b) hq = (hq ^ ((const unsigned char*) o[1].data())[b]) * 1099511628211ull;
+@@ -228,7 +256,8 @@ int main(int argc, char** argv) {
+         // the engine reads a different layer's weights every time: rotate over `cold_sets` copies (13 MB each)
+         std::vector<uint16_t*> cwd(cold_sets), cwu(cold_sets), cwi(cold_sets);
+         const std::vector<uint8_t> qd = q8_0_of_bf16(wd, D), qu = q8_0_of_bf16(wu, LR);
+-        std::vector<uint8_t*> cqd(cold_sets), cqu(cold_sets);
++        const std::vector<uint8_t> qda = to_aligned(qd), qua = to_aligned(qu);
++        std::vector<uint8_t*> cqd(cold_sets), cqu(cold_sets), cqda(cold_sets), cqua(cold_sets);
+         std::vector<float*> cwn(cold_sets);
+         for (int c = 0; c < cold_sets; ++c) {
+             cudaMalloc((void**) &cwd[c], wd.size() * 2); cudaMemcpy(cwd[c], wd.data(), wd.size() * 2, cudaMemcpyHostToDevice);
+@@ -236,17 +265,20 @@ int main(int argc, char** argv) {
+             cudaMalloc((void**) &cwi[c], wi.size() * 2); cudaMemcpy(cwi[c], wi.data(), wi.size() * 2, cudaMemcpyHostToDevice);
+             cudaMalloc((void**) &cqd[c], qd.size()); cudaMemcpy(cqd[c], qd.data(), qd.size(), cudaMemcpyHostToDevice);
+             cudaMalloc((void**) &cqu[c], qu.size()); cudaMemcpy(cqu[c], qu.data(), qu.size(), cudaMemcpyHostToDevice);
++            cudaMalloc((void**) &cqda[c], qda.size()); cudaMemcpy(cqda[c], qda.data(), qda.size(), cudaMemcpyHostToDevice);
++            cudaMalloc((void**) &cqua[c], qua.size()); cudaMemcpy(cqua[c], qua.data(), qua.size(), cudaMemcpyHostToDevice);
+             cudaMalloc((void**) &cwn[c], wn.size() * 4); cudaMemcpy(cwn[c], wn.data(), wn.size() * 4, cudaMemcpyHostToDevice);
+         }
+         uint8_t* dqm; unsigned* dcnt;   // the q8_1 image of mixed (STRATA_QFUSE_HC) as the engine asks for it
+         cudaMalloc((void**) &dqm, (size_t) TM * (N / 32) * 36); cudaMalloc((void**) &dcnt, (N / 32) * 4);
+         cudaMemset(dcnt, 0, (N / 32) * 4);
++        float* dxsg; cudaMalloc((void**) &dxsg, (size_t) TM * D * 4);   // STRATA_HC_XS_SHARE workspace
+         const bool with_q = std::getenv("STRATA_BENCH_QMIXED") != nullptr;
+         unsigned long long* dst;
+         cudaMalloc((void**) &dst, (size_t) iters * 4 * 8);
+         std::vector<unsigned long long> hst((size_t) iters * 4);
+         std::vector<K::FusedGrArgs> as((size_t) cold_sets * 8);
+-        for (int T = t_lo; T <= t_hi; ++T) for (int f = 0; f < 3; ++f) {
++        for (int T = t_lo; T <= t_hi; ++T) for (int f = 0; f < 5; ++f) {
+             K::fused_gr_set_fast(f == 1);
+             for (int c = 0; c < cold_sets; ++c)
+                 for (int t = 0; t < T; ++t) {
+@@ -256,7 +288,9 @@ int main(int argc, char** argv) {
+                     a.bo_prev = dbo + (size_t) t * N; a.inj_prev = dinj + (size_t) t * HC;
+                     a.w_norm = cwn[c]; a.w_down = cwd[c]; a.w_up = cwu[c]; a.w_inject = cwi[c];
+                     if (with_q) { a.q8_mixed = dqm + (size_t) t * (N / 32) * 36; a.q8_cnt = dcnt; }
+-                    if (f == 2) { a.q8_down = cqd[c]; a.q8_up = cqu[c]; }
++                    if (f >= 2) { a.q8_down = cqd[c]; a.q8_up = cqu[c]; }
++                    if (f == 3) { a.q8_down_al = cqda[c]; a.q8_up_al = cqua[c]; }
++                    if (f == 4) { a.xs_g = dxsg; }
+                     a.lo = dlo + (size_t) t * LR; a.rs = drs + (size_t) t * HC;
+                     a.inject_out = dio + (size_t) t * HC; a.mixed = dmix + (size_t) t * N;
+                 }
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index aecdb99..50484db 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -792,7 +793,7 @@ private:
+     void* arena_ = nullptr;
+     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
+     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+-    float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
++    float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr, *xs_ = nullptr;
+     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
+     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns
+     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index df6528a..5a4faea 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -320,6 +324,7 @@ inline bool route_window_on() {
+     return on;
+ }
+ inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
++inline bool g_hc_xs_share() { static const bool on = [] { const char* v = std::getenv("STRATA_HC_XS_SHARE"); return v != nullptr && v[0] == '1'; }(); return on; }
+ #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
+ 
+ struct Bump {
+@@ -1214,6 +1229,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
+         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
+         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
++        xs_ = b.take<float>(T * HC * N);   // STRATA_HC_XS_SHARE: [T][D] precomputed normalized input of the q8 read
+         // the q8_1 activations of one token group (or one column chunk of the head): at most kVerifyMaxT columns
+         const int qcols = (int) std::min<uint64_t>(T, (uint64_t) strata::kernels::kVerifyMaxT);
+         xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
+@@ -1827,6 +1843,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
+                 a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
+                 a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
++                a.q8_down_al = (const uint8_t*) wd[half]->hc_q8_al; a.q8_up_al = (const uint8_t*) wu[half]->hc_q8_al;
++                a.q8_inject_al = (const uint8_t*) wi[half]->hc_q8_al;
++                if (g_hc_xs_share()) a.xs_g = xs_;
+                 a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
+                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
+                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
+@@ -3075,6 +3094,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
+                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
+                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
++                a.q8_down_al = (const uint8_t*) hd->hc_q8_al; a.q8_up_al = (const uint8_t*) hu->hc_q8_al;
++                if (g_hc_xs_share()) a.xs_g = xs_;
+                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
+                 a.mixed = head_mixed_ + t * N;
+                 if (qcnt_ != nullptr) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36; }
