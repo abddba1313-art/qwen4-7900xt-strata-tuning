@@ -313,6 +313,10 @@ set STRATA_HIPBLASLT_TUNING=<repo>\hipblaslt\gfx1100-hipblaslt-100500.txt
 
 
 
+**上游验证（2026-12-16，ppkrol / Strata 维护者）**：在第二台 RX 7900 XTX（Win11，hipBLASLt 1.5.0/100500，`libhipblaslt.dll` 取自 0.1.75.1，另一个 1.5.0 构建）跑通：表里所有 solution id（1034–1036、2104）被接受，`STRATA_HIPBLASLT_VERBOSE=1` 对 8K prompt 的 GEMM 显示 `launches=18720 fallbacks=0`；greedy output ids 与无表逐 token 一致（128 tokens，plain + spec）。他把 PR #9769 的 30 行（与我们的 32 行形状零重叠）合进 shipped 32 行表 → **62 行**，gfx11 上自动加载（shipped 单独测 = 无表）。两轮交替、median of 3、每轮新起引擎：prompt 2048 1,622/1,572 → 2,262/2,113（+34–40%），8192 2,583/2,520 → 3,506/3,382，27K/54K 3,129/3,150 → 4,256/4,295（+36%）；decode plain 92.8/90.0 → 92.7/90.3、spec 220.2/211.6 → 218.4/210.5（持平）。三套形状（shipped 32 + PR 30 + 本仓库 32）零重叠，合计可成 94 行表。原帖：PR #9769 comment 7774201229；我们的回帖 7774383244。
+
+
+
 ## 2. DFlash2
 
 
@@ -1428,6 +1432,7 @@ floor 1,645 MiB → 首个请求只剩 ~0.2 GiB，低于 1 GiB 保留线，于�
 - [#8136](https://github.com/Niko1221/Strata/issues/8136#issuecomment-7669641711) — Balanced `.strata` 8.8 tok/s 的 elastic-KV 专家前缀机制
 - [#9571](https://github.com/Niko1221/Strata/issues/9571#issuecomment-7669639503) — 同悬崖的诊断 + 0.1.76 vs 0.1.79 对拍设计
 - [#9405](https://github.com/Niko1221/Strata/issues/9405#issuecomment-7669953118) — 同卡同档 134 tok/s 的对照数据
+- [PR #9769](https://github.com/Niko1221/Strata/pull/9769#issuecomment-7774383244) — gfx1100 hipBLASLt 100500 Qwen4 表：ppkrol 第二台 7900 XTX 验证（+34–40% prompt）并合并 30 行为 62 行 shipped 表
 - [PR #6813](https://github.com/Niko1221/Strata/pull/6813) — prefill 批事件补丁（+22.3% at 47K）； [PR #6862](https://github.com/Niko1221/Strata/pull/6862) — 对应 bench-results
 - [#5785](https://github.com/Niko1221/Strata/issues/5785) — longctx-proxy 介绍； [#2725](https://github.com/Niko1221/Strata/issues/2725) — RX 7900 XT (Windows HIP) 社区基准
 
