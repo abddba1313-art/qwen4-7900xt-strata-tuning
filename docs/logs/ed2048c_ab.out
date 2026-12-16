@@ -1,0 +1,59 @@
+[base r0] ready 10s env_extra={} exe=strata-expdec2048.exe
+[base r0] trace T: T1:27x10.47ms T2:93x11.55ms T3:323x12.34ms T4:233x13.68ms T6:1x16.28ms
+  [base r0] seed11: decode  183.1 | acc 145/233 =  62.2% | 2.31 tok/step | pp 4814
+  [base r0] seed12: decode  168.4 | acc 134/251 =  53.4% | 2.10 tok/step | pp 4882
+  [base r0] seed13: decode  171.3 | acc 138/255 =  54.1% | 2.17 tok/step | pp 4847
+  [base r0] seed21: decode  167.6 | acc 133/246 =  54.1% | 2.08 tok/step | pp 4885
+  [base r0] seed22: decode  185.7 | acc 149/242 =  61.6% | 2.39 tok/step | pp 4876
+  [base r0] seed23: decode  182.2 | acc 146/235 =  62.1% | 2.33 tok/step | pp 4858
+[dr2 r0] ready 10s env_extra={'STRATA_EXPDEC_DOWN': '1', 'STRATA_EXPDEC_DR': '2'} exe=strata-expdec2048.exe
+[dr2 r0] trace T: T1:50x10.16ms T2:40x11.89ms T3:286x12.24ms T4:230x13.70ms T6:23x16.78ms
+  [dr2 r0] seed11: decode  162.1 | acc 129/252 =  51.2% | 2.02 tok/step | pp 4808
+  [dr2 r0] seed12: decode  174.6 | acc 141/259 =  54.4% | 2.23 tok/step | pp 4870
+  [dr2 r0] seed13: decode  251.1 | acc 182/206 =  88.3% | 3.46 tok/step | pp 4836
+  [dr2 r0] seed21: decode  200.4 | acc 157/235 =  66.8% | 2.59 tok/step | pp 4876
+  [dr2 r0] seed22: decode  162.7 | acc 128/252 =  50.8% | 2.00 tok/step | pp 4859
+  [dr2 r0] seed23: decode  180.8 | acc 146/258 =  56.6% | 2.33 tok/step | pp 4837
+[dr2 r1] ready 10s env_extra={'STRATA_EXPDEC_DOWN': '1', 'STRATA_EXPDEC_DR': '2'} exe=strata-expdec2048.exe
+[dr2 r1] trace T: T1:28x10.11ms T2:100x11.40ms T3:275x12.24ms T4:217x13.59ms T6:18x16.58ms
+  [dr2 r1] seed11: decode  187.6 | acc 146/221 =  66.1% | 2.33 tok/step | pp 4797
+  [dr2 r1] seed12: decode  165.4 | acc 133/266 =  50.0% | 2.08 tok/step | pp 4874
+  [dr2 r1] seed13: decode  172.0 | acc 137/253 =  54.2% | 2.15 tok/step | pp 4844
+  [dr2 r1] seed21: decode  171.0 | acc 135/247 =  54.7% | 2.12 tok/step | pp 4883
+  [dr2 r1] seed22: decode  186.4 | acc 149/244 =  61.1% | 2.39 tok/step | pp 4854
+  [dr2 r1] seed23: decode  203.6 | acc 161/248 =  64.9% | 2.69 tok/step | pp 4832
+[base r1] ready 10s env_extra={} exe=strata-expdec2048.exe
+[base r1] trace T: T1:32x9.98ms T2:132x11.34ms T3:213x12.29ms T4:206x13.64ms T5:44x15.25ms T6:2x16.59ms
+  [base r1] seed11: decode  213.0 | acc 165/233 =  70.8% | 2.81 tok/step | pp 4803
+  [base r1] seed12: decode  166.3 | acc 132/246 =  53.7% | 2.06 tok/step | pp 4868
+  [base r1] seed13: decode  179.2 | acc 141/232 =  60.8% | 2.23 tok/step | pp 4863
+  [base r1] seed21: decode  183.5 | acc 145/234 =  62.0% | 2.31 tok/step | pp 4877
+  [base r1] seed22: decode  169.6 | acc 133/232 =  57.3% | 2.08 tok/step | pp 4869
+  [base r1] seed23: decode  208.4 | acc 161/229 =  70.3% | 2.69 tok/step | pp 4863
+[base r2] ready 10s env_extra={} exe=strata-expdec2048.exe
+[base r2] trace T: T1:28x10.10ms T2:173x11.36ms T3:123x12.38ms T4:182x13.53ms T6:82x16.79ms
+  [base r2] seed11: decode  175.8 | acc 137/225 =  60.9% | 2.15 tok/step | pp 4823
+  [base r2] seed12: decode  236.2 | acc 179/234 =  76.5% | 3.32 tok/step | pp 4882
+  [base r2] seed13: decode  171.6 | acc 139/250 =  55.6% | 2.19 tok/step | pp 4864
+  [base r2] seed21: decode  212.9 | acc 165/234 =  70.5% | 2.81 tok/step | pp 4863
+  [base r2] seed22: decode  173.1 | acc 135/226 =  59.7% | 2.12 tok/step | pp 4878
+  [base r2] seed23: decode  217.2 | acc 170/243 =  70.0% | 2.98 tok/step | pp 4849
+[dr2 r2] ready 10s env_extra={'STRATA_EXPDEC_DOWN': '1', 'STRATA_EXPDEC_DR': '2'} exe=strata-expdec2048.exe
+[dr2 r2] trace T: T1:34x10.17ms T2:102x11.46ms T3:324x12.27ms T4:218x13.59ms
+  [dr2 r2] seed11: decode  166.4 | acc 128/228 =  56.1% | 2.00 tok/step | pp 4824
+  [dr2 r2] seed12: decode  163.8 | acc 129/246 =  52.4% | 2.02 tok/step | pp 4890
+  [dr2 r2] seed13: decode  183.4 | acc 146/244 =  59.8% | 2.33 tok/step | pp 4840
+  [dr2 r2] seed21: decode  166.2 | acc 133/259 =  51.4% | 2.08 tok/step | pp 4877
+  [dr2 r2] seed22: decode  188.3 | acc 149/232 =  64.2% | 2.39 tok/step | pp 4874
+  [dr2 r2] seed23: decode  179.5 | acc 142/242 =  58.7% | 2.25 tok/step | pp 4845
+
+=== summary ===
+base      n=18 decode mean  186.9 | pp mean   4859 min   4803 max   4885 | acc  61.8% | tok/step 2.396
+dr2       n=18 decode mean  181.4 | pp mean   4851 min   4797 max   4890 | acc  58.5% | tok/step 2.302
+
+=== paired vs base (same round+seed) ===
+dr2       n=18 steps/s diff mean  +1.03% | pp diff mean  -0.17% | decode diff mean  -1.67%
+
+=== window ms by T (pooled) + reweighted to base ===
+base      reweighted 12.726 ms (cov 100.0%) delta +0.00% | T1:87x10.169 T2:398x11.393 T3:659x12.334 T4:621x13.621 T5:44x15.247 T6:85x16.775
+dr2       reweighted 12.364 ms (cov 97.7%) delta -2.84% | T1:112x10.150 T2:242x11.506 T3:885x12.252 T4:665x13.627 T6:41x16.691
