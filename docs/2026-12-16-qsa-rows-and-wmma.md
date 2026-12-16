@@ -67,3 +67,11 @@ gfx1100 没开；`qsa_select.cu` 的 rows 分支对 HIP 也编进（`docs/QSAROW
 
 - `config/strata-qwen4-gsq-iq3xxs-512k-uncensored.json`（现役配置：+`STRATA_QSA_ROWS=1`、`STRATA_HIP_WMMA=1`、`--mtp-draft-vocab`、`--mtp-q4 head`）
 - `bench/qsa_rows_ab.py`、`bench/wmma_ab.py`、`bench/ring_ab.py`
+
+## 顺带：两个 swift 启动器档（2026-12-16）
+
+- **swift-qwen4-q6k（512K 原生，同一个 qwen4 exe）**：同口径 A/B（6 seeds × 2 轮）base pp 3761 / qsa 3760（−0.03%）/ wmma 4465（**+18.72%**）；
+  窗口 27.292 → qsa 26.982（−1.14%，两轮同向）/ wmma 27.088（−0.75%）；acc 67.5% / 72.9% / 71.4%（无掉点）。
+  → 同配置已上线：`STRATA_HIP_WMMA=1` + `STRATA_QSA_ROWS=1`（备份 `.bak-pre-wmma`）；冒烟 ready 19 s、WMMA 日志行出现、短答 80.6 tok/s。
+- **swift-1.5-iq3_xxs（380K，flashnext exe）**：env 没设 HIP_WMMA → gfx11 默认集已含 `HIP_WMMA`/`HIP_FAST_DEC`（启动日志 11 个 matrix-core 开关 + WMMA 行）
+  → WMMA 早就在开，无需改。QSA_ROWS 测了：窗口 26.826 → 26.730 ms（−0.36%，逐 T 混合不同向）、pp −0.66% → 噪声，不加。
