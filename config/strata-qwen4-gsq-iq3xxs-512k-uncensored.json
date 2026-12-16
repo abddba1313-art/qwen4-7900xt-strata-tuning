@@ -47,7 +47,11 @@
     "1",
     "39",
     "--ple-row-cache",
-    "8388608"
+    "8388608",
+    "--mtp-draft-vocab",
+    "D:\\StrataModels\\mtp\\draft-vocab-qwen4-106299.bin",
+    "--mtp-q4",
+    "head"
   ],
   "cwd": "D:\\Strata\\app\\control",
   "tokenizer": "D:\\StrataModels\\packs\\qwen4-35b-gsq-iq3xxs-trunk40\\tokenizer",
@@ -69,8 +73,9 @@
     "STRATA_HIP_FAST_DEC": "0",
     "STRATA_ROUTE_WIN": "1",
     "STRATA_RDNA_Q6K": "1",
-    "STRATA_HIP_WMMA": "0",
-    "STRATA_SPEC_COST": "1"
+    "STRATA_HIP_WMMA": "1",
+    "STRATA_SPEC_COST": "1",
+    "STRATA_QSA_ROWS": "1"
   },
   "sampling": {
     "temperature": 1.0,
