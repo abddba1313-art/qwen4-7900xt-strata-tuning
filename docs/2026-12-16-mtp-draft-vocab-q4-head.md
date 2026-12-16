@@ -58,3 +58,32 @@ Qwen3.8-Flash-Next，n_embd 2560 / 48 层 / 512 专家）的解码内核是否�
 6. Qwen4 专属、swift 不适用：MTP chain4b 权重、`--kv int8`（swift 仍 k8v4）、`STRATA_RDNA_Q6K=1`/`ROUTE_WIN=1`（Qwen4 档 env）。
 
 冒烟资产：`swsmoke-{base,q4head,q4all}.{engine.log,serve.log,json}` + `profile-swsmoke-*.bin`（本机 `_tests/up0228/`）；生产 swift 配置未动。
+
+## 详细原理（补）
+
+### 草稿头的成本结构：为什么它是 draft 里最大的一笔
+
+MTP 草稿层每个草稿步都要把「草稿头」权重整张读一遍：形状 `[n_vocab][n_embd]`，Qwen4 的 n_vocab = 248,320、n_embd = 2048，头是 **Q6_K**
+（约 6.56 bit/权重）→ `248,320 × 2048 × 6.5625/8 ≈ 417 MB`。一个 verify 窗口里草稿层要连续提 3~4 个 draft token（`--spec 4`），
+每步都重读 417 MB → draft 占 3.38 ms/窗（窗口 15.61 = verify 12.16 + draft 3.38 + commit 0.07），全部是内存带宽受限的读取。
+
+### `--mtp-draft-vocab <file>`：草稿头只保留一个 token 子集
+
+`rt/draft_vocab.bin` 是一份 int32 的 token id 列表（106,299 个 = Qwen4 词表 248,320 的 42.8%）。引擎绑草稿头时只拷这些行进草稿头 buffer，
+草稿 logits 也只在这 106,299 个 token 上算 → 读取量按行数等比缩小：`106,299 × 2048 × 6.56 bit ≈ 170.3 MiB`（原 417 MB）。
+- 子集由 `terminal/tools/draft_vocab.py` 生成（`--add cjk` 把整个汉字/假名/谚文/中文标点脚本加进来；原版英文+代码子集里 55,328 个汉字只有 27 个，中文几乎提不出草稿）。
+- 代价：不在子集里的 token 草稿**永远不会建议**它 → 可能拉低接受率。`real_zh` 语料里只有 1.40% 的 token 在子集外 → 实测接受率没掉（61.9% → 62.6%）。
+- 质量：草稿只是提议，verify 每个 token 仍由主模型按原权重判定并采样 → 输出分布不变。
+
+### `--mtp-q4 head|proj|all`：草稿头/投影在加载时反量化再量化成 Q4_0
+
+`MtpDrafter::make_q4_head`（`mtp.cpp`）：把 `dhead_` 里这 106,299 行（Q6_K）拷回 host，逐行 `mtp_to_float` 反量化为 float，
+再用 ggml 参考量化器 `mtp_quant_q4_0` 重编码成 Q4_0（每 32 值 18 B），**原地替换**（buffer 按两种格式里更宽的行预留）。
+→ 草稿头每步读 116.8 MiB（原 170.3）；`--mtp-q4 proj` 另外把 10 个草稿投影（Q8_0 → Q4_0，21.5 MiB）也换掉，只多省 0.06 ms。
+`all` = head + proj，实测窗口与 `head` 相同（都是 13.17 ms）→ 选 `head`。
+
+### 为什么窗口 −8.1% 而 decode 折算 +8.8%
+
+窗口时间 = verify + draft + commit。draft 从 3.38 ms 压到约 2.2 ms → 窗口 14.33 → 13.17 ms（−8.1%）。
+decode tok/s 还乘接受率（tok/step），temp 1.0 的接受率噪声 ±4 点会盖住均值差（168 → 190 不含干净信号）；
+干净判据是「等接受率下」：窗口 −8.1% ≈ decode +8.8%。
