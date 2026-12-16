@@ -75,3 +75,41 @@ gfx1100 没开；`qsa_select.cu` 的 rows 分支对 HIP 也编进（`docs/QSAROW
   → 同配置已上线：`STRATA_HIP_WMMA=1` + `STRATA_QSA_ROWS=1`（备份 `.bak-pre-wmma`）；冒烟 ready 19 s、WMMA 日志行出现、短答 80.6 tok/s。
 - **swift-1.5-iq3_xxs（380K，flashnext exe）**：env 没设 HIP_WMMA → gfx11 默认集已含 `HIP_WMMA`/`HIP_FAST_DEC`（启动日志 11 个 matrix-core 开关 + WMMA 行）
   → WMMA 早就在开，无需改。QSA_ROWS 测了：窗口 26.826 → 26.730 ms（−0.36%，逐 T 混合不同向）、pp −0.66% → 噪声，不加。
+
+## 详细原理（补）
+
+### `STRATA_QSA_ROWS=1` 改的是什么：QSA indexer 的 block 打分核
+
+QSA 层（每 4 层一个 full attention，Qwen4 共 12 层）前面有一个 **indexer**：4 个 head（`idx_q_heads=4`）、每 head `idx_key_dim=128`、
+每 4 个 cell 合成一个 pooled key（`idx_block=4`）、选 `idx_top_k=2048` 个 cell 做稀疏 attention。
+decode 时对每个 query 先给每个 pooled block 打分（4 head 的点积 → relu → 相加），再取 top-k。
+
+- **旧 `block_scores_multi_kernel`**（nq ≤ 4 个 query 共用一次 key 读取）：每个 (block, query) 从 shared memory 读 4 个 head 的
+  query 切片（4 × LDS.128），每个 head 的 lane 乘积各做 5 次 shuffle（4 head × 5 = **20 次/block-query**）。nsys 显示瓶颈是
+  LDS 读 + shuffle 这两条管线，而不是 key 的全局读（key 只读一次给所有 query 复用）。
+- **新 `block_scores_rows_kernel`**（`qsa_select.cu`，`STRATA_QSA_ROWS=1` 且 nq ≤ 4 时启用）：
+  1. 每 lane 的 NQ 个 query 切片（4 head × float4）**常驻寄存器**（`qr[NQ][IDX_HEADS]`），整个 kernel 不再从 LDS 读 query；
+  2. 4 个 head 的 lane 乘积用 **reduce-scatter 配对**：先 `__shfl_xor(16)` 把 heads {0,1} 与 {2,3} 两两相加（2 个 shuffle 干 4 个 head），
+     再 `__shfl_xor(8)` 合到单 head，然后 `xor 4/2/1` 三步收尾 = **6 次 shuffle 出 4 个 head**（旧 20 次），再用 3 次 `__shfl_sync`
+     从 lane 8h 收集到 lane 0，按 head 顺序做 relu 相加。
+- **为什么是 exact（逐位同）**：每个和式加的条目、顺序与旧核的 `warp_sum` 一致（float 加法可交换），点积表达式同一份代码，
+  relu 顺序一致，尾 block 与 +1e9 惩罚也一样 → 同样的 score bits（`qsa_rows_bench` 对拍逐位相同）。
+- 效果：verify 窗口 12.628→12.470 ms（−1.32% / −1.33%，两轮同向；T1 −2.7%、T2 −0.7%、T3 −1.3%、T4 −1.3%），acc 不变。
+  作用域：verify 窗口 nq ≤ 4 的 block scorer；T5/6 走旧 multi 核。
+
+### `STRATA_HIP_WMMA=1` 改的是什么：prompt attention 搬到 RDNA3 矩阵核
+
+- **对象**：`qsa_prompt_attn.cu` 的 prompt（prefill）attention。旧路径在 gfx11 上回退到 FP32 逐 cell 内循环
+  （CUDA 的 `mma.sync` 没 HIP 等价物 → `__trap()` → 主机回退 FP32），每层 O(prompt × 上下文)，
+  prefill 4,051 tok/s 时它是主要慢项之一。
+- **指令**：gfx11/12 的 wave32 矩阵核原语 `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32`（16×16×16 f16 乘、fp32 累加，一条指令 4096 MAC）。
+  一个 wave 负责 64 个 head_dim（= 一个 int8 scale group，QSA head_dim=256 → 4 组）上的 `q·k` 与 `p·v`。
+- **精度做法**：q 和 p 拆成 FP16 的 hi+lo 两段（`p = p_hi + p_lo`，每段 fp16 精确），int8 KV 码（|code| ≤ 128）能被 fp16 **精确**表示
+  （`i8_to_h`）；scale 在 FP32 里乘；4 个 scale group 的 `q·k` 部分按固定顺序相加 → 确定性、FP32 级精度，
+  但**不逐位等于**旧 FP32 核（另一求和顺序）。R9700 上 teacher-forced KL 0.0003（28 prompts）/ 0.0014（8 长文）。
+  在 gfx11 上 16×16×16 的 fragment 布局和 gfx12 不同（`PA_KL=16`：A 的 lane l 持 row l%16 的全部 16 个 k，lanes 16..31 重复 0..15；
+  C/D 的 lane l 持 `D[2*i + l/16][l%16]`），代码里按 gfx11/gfx12 分别宏分派。
+- **为什么快 +19.9%**：q·k 和 p·v 从 FP32 逐 cell（每 cell 一条 FMA 链）换成 16×16×16 矩阵核，算力密度高一个量级；
+  prompt attention 的算量随上下文线性放大，所以 prefill 47K 从 4,051 到 4,856 tok/s（+19.87%），decode 窗口不变（decode 走的是 decode attention 核）。
+- **为什么以前判过它**：三条历史原因（没 HIP 核/被 k8v4 的 q4-v 守卫拒/3 seeds 单轮样本被 seed11 的异常接受率误导），见上文「为什么以前判过它」。
+- **验收**：非 exact 改动必须过端到端接受率门：本轮 12 对 acc 60.8%→61.2%（无掉点、逐 seed 无塌方）→ 上线。
