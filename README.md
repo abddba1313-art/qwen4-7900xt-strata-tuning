@@ -1388,6 +1388,12 @@ floor 1,645 MiB → 首个请求只剩 ~0.2 GiB，低于 1 GiB 保留线，于�
 - 同参数 clang 资源报告扫热核 VGPR spill：fused_gr（T1–5 的 gr_down_q8_fast）、qsa_decode_attn、native_mmvq、verify_kernels、qsa_prompt_attn、native_bf16 全 0 spill；只有 T≥6 的 gr_down、iq_kernels 2 个实例、qsa_select 的 `block_topk_reg_kernel`（1 个实例）、rdna_gr_up 有 spill。
 - 上游 q4_lite #9012（int8 KV attention 去 fp8 分支，256 VGPR/571 spill → 107/0，+2~5%）在 0.1.73 不适用：本树无 `STRATA_KV_FP8`，`attn_chunk_kernel<1,true>` 本就 0 spill。
 
+### 顺带：EXPDEC 2048 几何 + IQ down（不采纳）
+
+- 把 EXPDEC 扩到 q4_lite（n_embd 2048 / n_ff 512）并给 IQ 系 down 写了 `expdec_down_iq_kernel`；`iq_multi_parity` 25 组合 0 failures（逐位同）。
+- 但 gfx11 默认 `EXP_MODE=8`（fused gate/up + LDS down）更快：重加权窗口 base 12.538 vs expdec 12.815（+2.2%）；
+  单换 down（em=8 + `STRATA_EXPDEC_DOWN=1`）12.403 → 12.472（+0.55% 慢）→ 不采纳、生产未动。细节见 `docs/2026-12-16-expdec-2048-iq-down.md`。
+
 ### 顺带：两个 swift 档
 
 - **swift-qwen4-q6k（512K 原生，同一个 qwen4 exe）**：同口径 A/B base pp 3761 / qsa 3760 / wmma 4465（**+18.72%**）；窗口 27.292 → qsa 26.982（−1.14%）/ wmma 27.088（−0.75%）；acc 67.5→72.9→71.4%（无掉点）→ 已同样上线 `HIP_WMMA=1` + `QSA_ROWS=1`（`.bak-pre-wmma`）。
