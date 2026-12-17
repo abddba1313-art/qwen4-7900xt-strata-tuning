@@ -315,6 +315,13 @@ set STRATA_HIPBLASLT_TUNING=<repo>\hipblaslt\gfx1100-hipblaslt-100500.txt
 
 **上游验证（2026-12-16，ppkrol / Strata 维护者）**：在第二台 RX 7900 XTX（Win11，hipBLASLt 1.5.0/100500，`libhipblaslt.dll` 取自 0.1.75.1，另一个 1.5.0 构建）跑通：表里所有 solution id（1034–1036、2104）被接受，`STRATA_HIPBLASLT_VERBOSE=1` 对 8K prompt 的 GEMM 显示 `launches=18720 fallbacks=0`；greedy output ids 与无表逐 token 一致（128 tokens，plain + spec）。他把 PR #9769 的 30 行（与我们的 32 行形状零重叠）合进 shipped 32 行表 → **62 行**，gfx11 上自动加载（shipped 单独测 = 无表）。两轮交替、median of 3、每轮新起引擎：prompt 2048 1,622/1,572 → 2,262/2,113（+34–40%），8192 2,583/2,520 → 3,506/3,382，27K/54K 3,129/3,150 → 4,256/4,295（+36%）；decode plain 92.8/90.0 → 92.7/90.3、spec 220.2/211.6 → 218.4/210.5（持平）。三套形状（shipped 32 + PR 30 + 本仓库 32）零重叠，合计可成 94 行表。原帖：PR #9769 comment 7774201229；我们的回帖 7774383244。
 
+**更多独立复现（2026-12-17）**：
+- **rabbit718**（comment 7790251290）：Win11 / RX 7900 XTX / ROCm 10.2 / Strata 0.2.33（engine 0.1.83）/ Qwen4-35B-A3B Q4_K_M（Unsloth UD，`--prefill 7500`）/ Q8_0 PLE；
+  把 shipped 32 + 本仓库 32 + PR #9769 的 30 **合并成 94 行**（按 dtype/M/K/N/T 去重）→ prompt **2,600–2,700 → 4,175 tok/s（+55–60%）**，decode 不变，greedy 一致。
+  他注：Windows 上 f16 行只在 T 1–63 生效（prompt 的 f16 GEMM 走 WMMA 路径），prompt 收益来自 bf16 行；#9973 的表是 100202（ROCm 7.2.x），在 10.2 运行时直接被拒。
+- **ppkrol**（comment 7778381889）：引擎按「最近 T」选行、无距离上限；`--prefill 4096` 时 T 8192/16000/32000 的 bf16 行不会被选（我们是 `--prefill 32000` 才吃到那 30.6%）；f16 T=64 与 T=63 同 solution id 2104 → 同 kernel。
+- 合并表已放进本仓库：`hipblaslt/gfx1100-hipblaslt-100500-94rows.txt`（shipped 32 + 本仓库 32 + PR #9769 的 30，零形状重叠，94 行）。
+
 
 
 ## 2. DFlash2
