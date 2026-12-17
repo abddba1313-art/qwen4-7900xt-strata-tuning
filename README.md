@@ -321,6 +321,7 @@ set STRATA_HIPBLASLT_TUNING=<repo>\hipblaslt\gfx1100-hipblaslt-100500.txt
   他注：Windows 上 f16 行只在 T 1–63 生效（prompt 的 f16 GEMM 走 WMMA 路径），prompt 收益来自 bf16 行；#9973 的表是 100202（ROCm 7.2.x），在 10.2 运行时直接被拒。
 - **ppkrol**（comment 7778381889）：引擎按「最近 T」选行、无距离上限；`--prefill 4096` 时 T 8192/16000/32000 的 bf16 行不会被选（我们是 `--prefill 32000` 才吃到那 30.6%）；f16 T=64 与 T=63 同 solution id 2104 → 同 kernel。
 - 合并表已放进本仓库：`hipblaslt/gfx1100-hipblaslt-100500-94rows.txt`（shipped 32 + 本仓库 32 + PR #9769 的 30，零形状重叠，94 行）。
+- **已提上游 PR**：[Niko1221/Strata#10074](https://github.com/Niko1221/Strata/pull/10074) —— 把 `terminal/tools/hip/gfx1100-hipblaslt-100500.txt` 从 32 行换成 94 行（含 #9769 的 30 行）+ docs/AMD_HIP.md 一行；data-only，无代码。
 
 
 
