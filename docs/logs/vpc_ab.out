@@ -1,0 +1,41 @@
+[v0 r0] ready 10s env_extra={'STRATA_ATTN_VPIPE': '0'} exe=strata.exe
+[v0 r0] trace T: T1:43x10.73ms T2:146x12.10ms T3:255x12.85ms T4:231x14.33ms
+  [v0 r0] seed11: decode  177.8 | acc 147/226 =  65.0% | 2.35 tok/step | pp 4569
+  [v0 r0] seed12: decode  161.2 | acc 134/243 =  55.1% | 2.10 tok/step | pp 4654
+  [v0 r0] seed13: decode  159.7 | acc 132/233 =  56.7% | 2.06 tok/step | pp 4618
+  [v0 r0] seed21: decode  157.0 | acc 131/242 =  54.1% | 2.05 tok/step | pp 4636
+  [v0 r0] seed22: decode  161.0 | acc 132/231 =  57.1% | 2.06 tok/step | pp 4633
+  [v0 r0] seed23: decode  215.1 | acc 169/206 =  82.0% | 2.94 tok/step | pp 4614
+[v0lc0 r0] ready 10s env_extra={'STRATA_ATTN_VPIPE': '0', 'STRATA_ATTN_LANECELL': '0'} exe=strata.exe
+[v0lc0 r0] trace T: T1:18x11.11ms T2:180x12.36ms T3:224x13.21ms T4:250x14.61ms
+  [v0lc0 r0] seed11: decode  156.3 | acc 133/239 =  55.6% | 2.08 tok/step | pp 4592
+  [v0lc0 r0] seed12: decode  154.2 | acc 134/233 =  57.5% | 2.10 tok/step | pp 4659
+  [v0lc0 r0] seed13: decode  188.9 | acc 156/222 =  70.3% | 2.56 tok/step | pp 4629
+  [v0lc0 r0] seed21: decode  169.5 | acc 146/242 =  60.3% | 2.33 tok/step | pp 4658
+  [v0lc0 r0] seed22: decode  157.8 | acc 133/231 =  57.6% | 2.08 tok/step | pp 4644
+  [v0lc0 r0] seed23: decode  164.3 | acc 138/245 =  56.3% | 2.17 tok/step | pp 4633
+[v0lc0 r1] ready 10s env_extra={'STRATA_ATTN_VPIPE': '0', 'STRATA_ATTN_LANECELL': '0'} exe=strata.exe
+[v0lc0 r1] trace T: T1:27x10.91ms T2:99x12.32ms T3:361x13.10ms T4:226x14.62ms T6:1x18.21ms
+  [v0lc0 r1] seed11: decode  160.6 | acc 141/248 =  56.9% | 2.23 tok/step | pp 4597
+  [v0lc0 r1] seed12: decode  180.4 | acc 58/94 =  61.7% | 2.53 tok/step | pp 4702
+  [v0lc0 r1] seed13: decode  156.4 | acc 132/247 =  53.4% | 2.06 tok/step | pp 4664
+  [v0lc0 r1] seed21: decode  161.4 | acc 137/256 =  53.5% | 2.15 tok/step | pp 4640
+  [v0lc0 r1] seed22: decode  166.4 | acc 141/241 =  58.5% | 2.23 tok/step | pp 4636
+  [v0lc0 r1] seed23: decode  171.2 | acc 143/227 =  63.0% | 2.27 tok/step | pp 4624
+  [v0lc0 r1] seed-1: decode  169.2 | acc 142/235 =  60.4% | 2.25 tok/step | pp 4637
+[v0 r1] ready 10s env_extra={'STRATA_ATTN_VPIPE': '0'} exe=strata.exe
+[v0 r1] trace T: T1:13x10.77ms T2:71x12.15ms T3:278x12.90ms T4:236x14.36ms T6:30x17.14ms
+  [v0 r1] seed11: decode  179.9 | acc 148/232 =  63.8% | 2.37 tok/step | pp 4594
+  [v0 r1] seed12: decode  162.1 | acc 138/267 =  51.7% | 2.17 tok/step | pp 4665
+  [v0 r1] seed13: decode  194.4 | acc 158/225 =  70.2% | 2.61 tok/step | pp 4645
+  [v0 r1] seed21: decode  210.7 | acc 171/241 =  71.0% | 3.01 tok/step | pp 4654
+  [v0 r1] seed22: decode  162.4 | acc 140/277 =  50.5% | 2.21 tok/step | pp 4641
+  [v0 r1] seed23: decode  152.7 | acc 131/284 =  46.1% | 2.05 tok/step | pp 4629
+
+=== summary ===
+v0        n=12 decode mean  174.5 | pp mean   4629 min   4569 max   4665 | acc  59.5% | tok/step 2.332
+v0lc0     n=13 decode mean  165.9 | pp mean   4640 min   4592 max   4702 | acc  58.6% | tok/step 2.233
+
+=== paired vs base (same round+seed) ===
+
+=== window ms by T (pooled) + reweighted to base ===
