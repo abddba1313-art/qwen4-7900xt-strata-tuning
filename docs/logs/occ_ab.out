@@ -1,0 +1,57 @@
+[prod r0] ready 10s env_extra={} exe=strata.exe
+[prod r0] trace T: T1:12x10.54ms T2:138x11.77ms T3:273x12.68ms T4:246x14.08ms
+  [prod r0] seed11: decode  163.7 | acc 134/237 =  56.5% | 2.10 tok/step | pp 4609
+  [prod r0] seed12: decode  165.4 | acc 138/253 =  54.5% | 2.17 tok/step | pp 4683
+  [prod r0] seed13: decode  165.8 | acc 137/249 =  55.0% | 2.15 tok/step | pp 4654
+  [prod r0] seed21: decode  175.0 | acc 143/243 =  58.8% | 2.27 tok/step | pp 4654
+  [prod r0] seed22: decode  187.9 | acc 142/208 =  68.3% | 2.42 tok/step | pp 4654
+  [prod r0] seed23: decode  183.3 | acc 149/240 =  62.1% | 2.39 tok/step | pp 4627
+[ctrl r0] ready 10s env_extra={} exe=strata-occ-ctrl.exe
+[ctrl r0] trace T: T1:20x10.56ms T2:175x11.78ms T3:259x12.72ms T4:223x13.99ms T6:1x17.77ms
+  [ctrl r0] seed11: decode  158.7 | acc 128/247 =  51.8% | 2.00 tok/step | pp 4594
+  [ctrl r0] seed12: decode  160.4 | acc 131/245 =  53.5% | 2.05 tok/step | pp 4664
+  [ctrl r0] seed13: decode  173.5 | acc 142/235 =  60.4% | 2.25 tok/step | pp 4642
+  [ctrl r0] seed21: decode  180.9 | acc 146/224 =  65.2% | 2.33 tok/step | pp 4649
+  [ctrl r0] seed22: decode  170.7 | acc 140/233 =  60.1% | 2.21 tok/step | pp 4636
+  [ctrl r0] seed23: decode  170.0 | acc 141/242 =  58.3% | 2.23 tok/step | pp 4621
+[occ16 r0] ready 10s env_extra={} exe=strata-occ-occ16.exe
+[occ16 r0] trace T: T1:31x10.76ms T2:105x12.15ms T3:240x12.98ms T4:257x14.31ms
+  [occ16 r0] seed11: decode  208.6 | acc 167/215 =  77.7% | 2.88 tok/step | pp 4570
+  [occ16 r0] seed12: decode  150.3 | acc 125/262 =  47.7% | 1.95 tok/step | pp 4655
+  [occ16 r0] seed13: decode  174.3 | acc 146/236 =  61.9% | 2.33 tok/step | pp 4630
+  [occ16 r0] seed21: decode  161.9 | acc 133/232 =  57.3% | 2.08 tok/step | pp 4635
+  [occ16 r0] seed22: decode  177.2 | acc 149/238 =  62.6% | 2.39 tok/step | pp 4621
+  [occ16 r0] seed23: decode  176.3 | acc 147/240 =  61.2% | 2.35 tok/step | pp 4604
+[occ16 r1] ready 10s env_extra={} exe=strata-occ-occ16.exe
+[occ16 r1] trace T: T1:19x10.89ms T2:129x12.07ms T3:251x13.05ms T4:268x14.34ms T6:1x17.71ms
+  [occ16 r1] seed11: decode  150.3 | acc 123/236 =  52.1% | 1.92 tok/step | pp 4550
+  [occ16 r1] seed12: decode  162.4 | acc 139/258 =  53.9% | 2.19 tok/step | pp 4637
+  [occ16 r1] seed13: decode  178.3 | acc 150/259 =  57.9% | 2.42 tok/step | pp 4622
+  [occ16 r1] seed21: decode  196.1 | acc 162/226 =  71.7% | 2.72 tok/step | pp 4638
+  [occ16 r1] seed22: decode  178.6 | acc 148/225 =  65.8% | 2.37 tok/step | pp 4628
+  [occ16 r1] seed23: decode  168.2 | acc 140/238 =  58.8% | 2.21 tok/step | pp 4597
+[ctrl r1] ready 10s env_extra={} exe=strata-occ-ctrl.exe
+[ctrl r1] trace T: T1:15x10.74ms T2:142x11.92ms T3:185x12.87ms T4:282x14.14ms T6:1x16.73ms
+  [ctrl r1] seed11: decode  175.5 | acc 145/241 =  60.2% | 2.31 tok/step | pp 4566
+  [ctrl r1] seed12: decode  170.0 | acc 141/247 =  57.1% | 2.23 tok/step | pp 4649
+  [ctrl r1] seed13: decode  157.9 | acc 128/236 =  54.2% | 2.00 tok/step | pp 4612
+  [ctrl r1] seed21: decode  194.7 | acc 158/228 =  69.3% | 2.61 tok/step | pp 4639
+  [ctrl r1] seed22: decode  167.9 | acc 141/244 =  57.8% | 2.23 tok/step | pp 4625
+  [ctrl r1] seed23: decode  243.5 | acc 182/211 =  86.3% | 3.46 tok/step | pp 4618
+[prod r1] ready 10s env_extra={} exe=strata.exe
+[prod r1] trace T: T1:36x10.78ms T2:43x12.28ms T3:363x12.86ms T4:234x14.19ms
+  [prod r1] seed11: decode  165.8 | acc 135/234 =  57.7% | 2.12 tok/step | pp 4564
+  [prod r1] seed12: decode  171.0 | acc 141/246 =  57.3% | 2.23 tok/step | pp 4652
+  [prod r1] seed13: decode  148.5 | acc 123/280 =  43.9% | 1.92 tok/step | pp 4626
+  [prod r1] seed21: decode  184.1 | acc 152/251 =  60.6% | 2.46 tok/step | pp 4641
+  [prod r1] seed22: decode  163.3 | acc 139/256 =  54.3% | 2.19 tok/step | pp 4620
+  [prod r1] seed23: decode  165.2 | acc 143/259 =  55.2% | 2.27 tok/step | pp 4598
+
+=== summary ===
+prod      n=12 decode mean  169.9 | pp mean   4632 min   4564 max   4683 | acc  56.7% | tok/step 2.223
+ctrl      n=12 decode mean  177.0 | pp mean   4626 min   4566 max   4664 | acc  60.8% | tok/step 2.324
+occ16     n=12 decode mean  173.5 | pp mean   4616 min   4550 max   4655 | acc  60.3% | tok/step 2.317
+
+=== paired vs base (same round+seed) ===
+
+=== window ms by T (pooled) + reweighted to base ===
