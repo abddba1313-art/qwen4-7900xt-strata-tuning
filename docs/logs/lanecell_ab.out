@@ -1,0 +1,40 @@
+[prod r0] ready 11s env_extra={} exe=strata.exe
+[prod r0] trace T: T1:28x11.03ms T2:121x12.01ms T3:286x13.00ms T4:220x14.46ms T6:11x17.67ms
+  [prod r0] seed11: decode  153.1 | acc 127/235 =  54.0% | 1.98 tok/step | pp 4586
+  [prod r0] seed12: decode  165.2 | acc 139/231 =  60.2% | 2.19 tok/step | pp 4652
+  [prod r0] seed13: decode  186.6 | acc 151/218 =  69.3% | 2.44 tok/step | pp 4612
+  [prod r0] seed21: decode  169.8 | acc 143/236 =  60.6% | 2.27 tok/step | pp 4631
+  [prod r0] seed22: decode  168.4 | acc 145/259 =  56.0% | 2.31 tok/step | pp 4631
+  [prod r0] seed23: decode  193.6 | acc 158/232 =  68.1% | 2.61 tok/step | pp 4625
+[new r0] ready 10s env_extra={} exe=strata-lanecell.exe
+[new r0] trace T: T1:10x10.86ms T2:113x12.59ms T3:296x13.35ms T4:216x14.83ms
+  [new r0] seed11: decode  163.3 | acc 139/216 =  64.4% | 2.19 tok/step | pp 4560
+  [new r0] seed12: decode  164.8 | acc 142/241 =  58.9% | 2.25 tok/step | pp 4630
+  [new r0] seed13: decode  166.2 | acc 143/240 =  59.6% | 2.27 tok/step | pp 4613
+  [new r0] seed21: decode  176.5 | acc 151/230 =  65.7% | 2.44 tok/step | pp 4620
+  [new r0] seed22: decode  168.1 | acc 147/242 =  60.7% | 2.35 tok/step | pp 4603
+  [new r0] seed23: decode  164.9 | acc 142/258 =  55.0% | 2.25 tok/step | pp 4604
+[new r1] ready 10s env_extra={} exe=strata-lanecell.exe
+[new r1] trace T: T1:32x11.00ms T2:103x12.40ms T3:229x13.32ms T4:221x14.69ms T6:50x17.89ms
+  [new r1] seed11: decode  203.9 | acc 169/226 =  74.8% | 2.94 tok/step | pp 4566
+  [new r1] seed12: decode  155.1 | acc 136/272 =  50.0% | 2.13 tok/step | pp 4654
+  [new r1] seed13: decode  169.5 | acc 150/250 =  60.0% | 2.42 tok/step | pp 4603
+  [new r1] seed21: decode  158.5 | acc 141/263 =  53.6% | 2.23 tok/step | pp 4614
+  [new r1] seed22: decode  166.9 | acc 143/255 =  56.1% | 2.27 tok/step | pp 4600
+  [new r1] seed23: decode  157.4 | acc 134/256 =  52.3% | 2.10 tok/step | pp 4610
+[prod r1] ready 10s env_extra={} exe=strata.exe
+[prod r1] trace T: T1:10x10.97ms T2:82x12.25ms T3:146x13.03ms T4:310x14.23ms T6:38x17.35ms
+  [prod r1] seed11: decode  238.8 | acc 182/213 =  85.4% | 3.46 tok/step | pp 4580
+  [prod r1] seed12: decode  167.9 | acc 139/259 =  53.7% | 2.19 tok/step | pp 4628
+  [prod r1] seed13: decode  196.1 | acc 163/248 =  65.7% | 2.75 tok/step | pp 4598
+  [prod r1] seed21: decode  169.9 | acc 143/254 =  56.3% | 2.27 tok/step | pp 4615
+  [prod r1] seed22: decode  162.3 | acc 143/287 =  49.8% | 2.27 tok/step | pp 4625
+  [prod r1] seed23: decode  176.0 | acc 154/287 =  53.7% | 2.51 tok/step | pp 4592
+
+=== summary ===
+prod      n=12 decode mean  179.0 | pp mean   4615 min   4580 max   4652 | acc  60.4% | tok/step 2.436
+new       n=12 decode mean  167.9 | pp mean   4606 min   4560 max   4654 | acc  58.9% | tok/step 2.318
+
+=== paired vs base (same round+seed) ===
+
+=== window ms by T (pooled) + reweighted to base ===
