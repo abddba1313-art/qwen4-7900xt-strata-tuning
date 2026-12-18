@@ -1455,6 +1455,25 @@ v0.2.34 release notes 说 q4_lite build 去 `ATTN_LANECELL` 在 7900 XT 上 writ
 文档：`docs/2026-12-18-lanecell-spill-7900xt.md`；工具 `tools/vgpr_dump.py`；数据 `docs/logs/vgpr-2026-12-18.txt` + `docs/logs/{lc3_ab,lc184_ab,lanecell_ab,vpc_ab}.out`；脚本 `bench/{lc3_ab,lc184_ab,lanecell_ab,vpipe_ab}.py`。
 
 
+
+## 2026-12-19：`__launch_bounds__` occupancy 提示扫描——默认 108 VGPR / 0 spill 就是最优
+
+学 Avalon（llama.cpp fork）的 `__launch_bounds__(nthreads, occupancy)`（HIP 下 occupancy = waves/SIMD，1536 VGPR/SIMD）给 `attn_chunk_kernel` 扫第二参数 N：
+
+| N | `<1,true>` VGPR / spill | 说明 |
+|---:|---|---|
+| 默认 | 108 / 0 | 基线 |
+| 3 | 108 / 0 | cap 不绑定 |
+| 12 | 110 / 0 | 同档（按 8 粒度归 112） |
+| 15 / 16 | 96 / 18 | cap=1536/16=96，唯一把 VGPR 压下来的档 |
+| 18 | 108 / 0 | 超 16 waves/SIMD 上限，被编译器忽略 |
+
+A/B（47K real_zh，6 seeds × 2 轮，300W，重加权窗口 ms）：prod 13.070 / ctrl（同树重编）13.041（−0.22%）/ **occ16 13.280（+1.61%）**；另一轮 prod 13.039 / ctrl 13.077 / occ12 13.050（−0.2% vs ctrl，噪声内）。
+→ 压 occupancy 换来的 18 spill 代价 > 收益，**默认不加第二参数即最优**，不采纳。
+
+文档：`docs/2026-12-19-occupancy-hint-scan.md`；脚本 `bench/{occ_ab,occ12_ab}.py`；数据 `docs/logs/{occ_ab,occ12_ab}.out` + `docs/logs/vgpr-occupancy-2026-12-19.txt`。
+
+
 ---
 
 ---
@@ -1462,6 +1481,8 @@ v0.2.34 release notes 说 q4_lite build 去 `ATTN_LANECELL` 在 7900 XT 上 writ
 ## 文档
 
 
+
+- [occupancy 提示（launch_bounds 第二参数）扫描：默认 108 VGPR / 0 spill 已是最优](docs/2026-12-19-occupancy-hint-scan.md) — N=15/16 → 96 VGPR + 18 spill → 窗口 +1.61%；N=12（110 VGPR）噪声内；不采纳
 
 - [ATTN_LANECELL 方向之谜的根因：上游 0.1.83/0.1.84 构建的 int8 lane-cell kernel 大 spill](docs/2026-12-18-lanecell-spill-7900xt.md) — 同一份源码：上游 256 VGPR/584 spill vs 自编 0.1.73 108/0；上游 +17~29% 是 spill 绕行，我们构建开了反而快 2~3%
 
