@@ -1434,6 +1434,27 @@ bench：`bench/{hc1024_ab,hc_profile,kq_all_ab,mtp_slim_ab,mtp_slim_smoke,w32_mm
 
 文件：`docs/2026-12-16-qsa-rows-and-wmma.md`、`bench/qsa_rows_ab.py`、`bench/wmma_ab.py`、`bench/ring_ab.py`；`config/strata-qwen4-gsq-iq3xxs-512k-uncensored.json` 已更新。
 
+
+## 2026-12-18：`ATTN_LANECELL` 方向之谜的根因——上游 0.1.83/0.1.84 构建的 int8 lane-cell kernel 大 spill（256 VGPR / 584）
+
+v0.2.34 release notes 说 q4_lite build 去 `ATTN_LANECELL` 在 7900 XT 上 writing +17~29%（提交 b95b863d）。我们把这行默认改动合并进自编 0.1.73，实测反而 **−2.8% 窗口**（三臂 A/B：prod 13.157 ms / ctrl 同树重编 13.248 +0.69% / new 去 LANECELL 13.522 **+2.77%**，6 seeds × 2 轮，47K，300W）。
+判别实验（ql184 同一个 exe，同口径）：默认 off 13.789 ms → `STRATA_ATTN_LANECELL=1` 16.973 ms（**+23.1%**）→ 0.1.84 里 lane-cell 确实慢；0.1.73 里同一开关反而是快 2~3%（12.69 vs 12.96）→ 是构建差异，不是工作负载差异。
+
+**根因**（`llvm-objdump --offloading` 解 gfx1100 bundle + `llvm-readelf -n` 的 `.vgpr_count` / `.vgpr_spill_count`）：
+
+| 构建 | `attn_chunk_kernel<1,LANE_CELL=true>`（int8） | `<1,false>` | `<0,true>` | `<2,true>` |
+|---|---:|---:|---:|---:|
+| 自编 0.1.73（clang24 10-22） | **108 VGPR / spill 0** | 36~53 | 100~103 | 103 |
+| 上游 ql184 0.1.84 | **256 VGPR / spill 584** | 36 | 103 | 104 |
+| 上游 ql183 0.1.83 | **256 VGPR / spill 584** | 36 | 103 | 104 |
+
+- `kv_mode=1`（int8）和 `3`（k8v4）的 LANE_CELL 实例在上游构建里 256 VGPR 打顶 + 584 spill → 1 wave/SIMD + spill 流量 → 窗口 12.7→16.4 ms；`<0,true>`/`<2,true>` 两边都 103~104 无 spill。
+- 所以上游的「+17~29%」不是 lane-cell 算法慢，而是**他们发布构建 codegen 大 spill 的绕行**；0.2.33→0.2.34 的「整体提升」也是同一件事（0.1.83 同样 spill）。我们构建 108 VGPR / 0 spill，lane-cell 本来 +2~3%（bit-identical scores）→ **不合并、不部署**，生产 exe 5779d653 未动，源码树已还原。
+- 已排除本地 VPIPE 补丁：`STRATA_ATTN_VPIPE=0` 时 lane-cell 仍快（12.87 vs 13.14 ms）。
+
+文档：`docs/2026-12-18-lanecell-spill-7900xt.md`；工具 `tools/vgpr_dump.py`；数据 `docs/logs/vgpr-2026-12-18.txt` + `docs/logs/{lc3_ab,lc184_ab,lanecell_ab,vpc_ab}.out`；脚本 `bench/{lc3_ab,lc184_ab,lanecell_ab,vpipe_ab}.py`。
+
+
 ---
 
 ---
@@ -1441,6 +1462,8 @@ bench：`bench/{hc1024_ab,hc_profile,kq_all_ab,mtp_slim_ab,mtp_slim_smoke,w32_mm
 ## 文档
 
 
+
+- [ATTN_LANECELL 方向之谜的根因：上游 0.1.83/0.1.84 构建的 int8 lane-cell kernel 大 spill](docs/2026-12-18-lanecell-spill-7900xt.md) — 同一份源码：上游 256 VGPR/584 spill vs 自编 0.1.73 108/0；上游 +17~29% 是 spill 绕行，我们构建开了反而快 2~3%
 
 - [trellis vs 表查家族：四家引擎同卡横向查证](docs/2026-12-11-trellis-vs-table-quant-gfx1100.md) — 本机 4,670 已是 trellis 家族在 gfx1100 上最快（EXL3 只有 505–1,180）；同模型在 RTX 3090 上是 5,057，只差 7.6%
 
