@@ -886,6 +886,39 @@ index b94c4f8..fa979e7 100644
  # ---- ncx: the .strata v3.1 pack runtime (nc-cuda lane) on the same HIP core ----
  enable_language(C)
  set(_ncx_zd "${_engine_root}/third_party/zstd-dec")
+diff --git "a/D:\\StrataSrc\\_diff_0235orig\\engine_src_nemochonk_nc_http_server.hpp" "b/D:\\StrataSrc\\upstream\\Strata-0.2.35\\engine\\src\\nemochonk\\nc_http_server.hpp"
+index 944ea88..f7c5aac 100644
+--- "a/D:\\StrataSrc\\_diff_0235orig\\engine_src_nemochonk_nc_http_server.hpp"
++++ "b/D:\\StrataSrc\\upstream\\Strata-0.2.35\\engine\\src\\nemochonk\\nc_http_server.hpp"
+@@ -699,6 +699,7 @@ inline int run_openai_http_server(NcEngine& eng,
+         scfg.host.c_str(), scfg.port, model_id.c_str(), pl.num_gpus, opts.peer_device,
+         (int)pl.mtp_loaded, opts.mtp_depth, opts.max_ctx, pl.total_vram_experts, pl.total_moe_experts,
+         scfg.host.c_str(), scfg.port);
++    std::fprintf(stderr, "[nc-http] ready: http://%s:%d/v1\n", scfg.host.c_str(), scfg.port);
+     if (!bind_loopback) {
+         std::fprintf(stderr,
+             "[nc-http] WARNING: binding to non-loopback host '%s' without authentication! "
+@@ -750,6 +751,20 @@ inline int run_openai_http_server(NcEngine& eng,
+             continue;
+         }
+ 
++        if (req.method == "GET" && req.path == "/") {
++            std::string body = "<!doctype html><meta charset=\"utf-8\"><title>strata-nemochonk</title>"
++                               "<h3>strata-nemochonk</h3><p>OpenAI-compatible base URL: <code>http://" +
++                               scfg.host + ":" + std::to_string(scfg.port) + "/v1</code></p><p>model: <code>" +
++                               json_escape(model_id) + "</code> | <a href=\"/health\">/health</a> | "
++                               "<a href=\"/v1/models\">/v1/models</a></p>";
++            std::ostringstream oss;
++            oss << "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "
++                << body.size() << "\r\n" << cors_hdrs << "Connection: close\r\n\r\n" << body;
++            send_str(cli, oss.str());
++            nc_close_sock(cli);
++            continue;
++        }
++
+         if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
+             std::ostringstream oss;
+             oss << "{\"status\":\"ok\",\"arch\":\"nemochonk\",\"model\":\"" << json_escape(model_id)
 diff --git "a/D:\\StrataSrc\\upstream\\Strata-0.2.35\\engine\\src\\nemochonk\\nc_iq_tables.hpp" "b/D:\\StrataSrc\\upstream\\Strata-0.2.35\\engine\\src\\nemochonk\\nc_iq_tables.hpp"
 new file mode 100644
 index 0000000..99b51a5
