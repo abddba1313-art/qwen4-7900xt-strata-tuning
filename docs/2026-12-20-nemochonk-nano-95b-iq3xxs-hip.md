@@ -88,3 +88,10 @@ build:  D:\StrataSrc\build-nc-hip-tr24.bat
 - 加载 25~31s；无 MTP：dense 4.32GiB VRAM + 专家 14.06GiB VRAM（233/512 槽/层）+ host RAM 专家 30.90GiB；带 MTP：4.60GiB + 13.78GiB（203 槽/层）+ 34.75GiB。
 - 短答 tg 18~40 tok/s（VRAM 专家命中 88~99%）；1024-token 长答 52.84 tok/s（MTP 33.1%）。
 - HTTP `/health` 与 `/v1/chat/completions` 已验（ss=OpenAI 兼容，`--served-model-name nemochonk`）。
+
+## 9. 图形启动器集成与 380K 上下文（单请求）
+
+- 380K（`--ctx 389120`）下 KV 量化实测（MTP 开）：bf16 → dense 8.71GiB + 专家 9.64GiB（142/512 槽/层）；**q8_0 → 7.15 + 11.20GiB（165/512）**；q4_0 → 6.31 + 12.01GiB（177/512）。q8_0 放得下，不需要 K8V4（引擎 `--kv` 只有 bf16/q8_0/q4_0 整体三档）。对照 32K/64K/128K = 4.89/5.24/5.94GiB（199/194/183 槽）→ 每 32K 约 +0.35GiB、-5~6 槽。
+- HTTP 服务改动（`nc_http_server.hpp`）：启动打 `[nc-http] ready: http://host:port/v1`（启动器就绪标记）；新增 GET `/` 提示页。
+- 图形启动器（`D:\Strata\launcher.py`）加 `direct: true` 配置支持：直接起引擎自带 HTTP 服务（不走 control serve），用 `--ctx` 显示 380K；配置 `D:\Strata\strata-nemochonk-iq3xxs.json`（q8_0 KV、MTP d=2、CPU 视觉、`--gpu-ids 1`、port 8080）。
+- nemochonk `/props` 返回 `total_slots: 1`：服务本身单槽串行，天然按单请求运行。
