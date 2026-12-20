@@ -1,0 +1,21 @@
+--- generate.cpp.bak-pre-batchchunk	2026-12-20 14:50:58.540641000 +0800
++++ generate.cpp	2026-12-20 14:58:20.695737800 +0800
+@@ -21135,8 +21135,16 @@
+                 }();
+                 // a piece's chunk: the buffers' chunk, or with a plan as many whole planned chunks as that holds (the
+                 // stages still pipeline inside a piece, and every piece starts on the plan's grid)
+-                const int64_t C = planned ? std::max<int64_t>(1, sp.chunk() / plan.chunk) * plan.chunk
+-                                          : std::max<int64_t>(sp.chunk(), 1);
++                const int64_t batch_cap = [] {
++                    const char* v = std::getenv("STRATA_BATCH_PREFILL_CHUNK");
++                    if (v == nullptr || v[0] == '\0') return (int64_t) 0;
++                    const int64_t c = (int64_t) std::max<long long>(0, std::atoll(v));
++                    return c >= 256 ? (c / 256) * 256 : 0;
++                }();
++                const int64_t chunk_beside = (batch_cap > 0 && o.batch > 0 && batch_on() && sp.chunk() > batch_cap)
++                                                 ? batch_cap : sp.chunk();
++                const int64_t C = planned ? std::max<int64_t>(1, chunk_beside / plan.chunk) * plan.chunk
++                                          : std::max<int64_t>(chunk_beside, 1);
+                 const int64_t C_read = planned ? plan.chunk : C;   // what the yield test calls a chunk
+                 // BYIELD <ys> with the read stopped at q (nothing in flight): the part read waits in slot ys and the
+                 // read ends with e = "yield" (true); false when it cannot give way there (the read goes on).  Only
