@@ -1,0 +1,43 @@
+[a] ready 10s model=qwen4-35b-a3b-gsq-iq3s-uncensored
+[A] prompt1 wall 2.23s usage {'prompt_tokens': 6159, 'completion_tokens': 16, 'total_tokens': 6175, 'prompt_tokens_details': {'cached_tokens': 0}, 'completion_tokens_details': {'reasoning_tokens': 16}}
+[A] prompt2 wall 1.99s usage {'prompt_tokens': 6121, 'completion_tokens': 4, 'total_tokens': 6125, 'prompt_tokens_details': {'cached_tokens': 0}, 'completion_tokens_details': {'reasoning_tokens': 4}}
+[A] prompt3 wall 2.06s usage {'prompt_tokens': 6541, 'completion_tokens': 4, 'total_tokens': 6545, 'prompt_tokens_details': {'cached_tokens': 0}, 'completion_tokens_details': {'reasoning_tokens': 4}}
+[a] --- key log lines ---
+  [strata] 2026-12-20 14:35:47 engine started: D:\Strata\engine-qwen4-0.1.73-q4lite\strata.exe --serve --pack D:\StrataModels\packs\qwen4-35b-gsq-iq3s-trunk40 --native E:\models\qwen4-35b\qwen4-35b-gsq-iq3s-trunk40.gguf --native-dense-gguf E:\models\qwen4-35b\qwen4-35b-gsq-iq3s-trunk40.gguf --ple-gguf
+  strata: gfx11 (RDNA3): 9 matrix-core prompt & MoE switches on by default (STRATA_GFX11_WMMA_DEFAULTS=0 or STRATA_GFX11_DEFAULTS=0 turns them off; NAME=0 turns one off): PA_FAST SELECT_WMMA PF_GEMM HC_UPMIX PF_F16 PF_DM16 PF_P1A PF_P1A_L2 DFLASH_WMMA
+  strata: WARNING --prefill 32000: prompt chunks of 8192 tokens or more crashed the engine on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, #1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at 6144
+  strata generate: profile D:\Strata\_tests\up0228\profile-spill-a.bin: 10240 ranked pairs, built for 10240 slots
+  strata: STRATA_HIP_WMMA: the prompt attention on matrix cores on (gfx1100)
+  strata: prompt kernels: every chunk runs 40 of 40 layers on the FP16 path.
+  strata serve: the prompt path borrows 7331 CUDA0 cache slots (9.04 GiB)
+  strata serve: conversation cache: SSD tier in D:\Strata\_tests\up0228\spilltest\fp-b71eb1411d5b31e2, up to 1024 MiB, kept across restarts: 0 conversations adopted from the last run, 0 MiB
+  strata: prompt copies: a copied event every 64 streamed experts (STRATA_PREFILL_COPY_EVENT_EVERY), one wait per release event (STRATA_PREFILL_COPY_WAIT_DEDUPE)
+  strata serve: prompt 1173 tokens = 0 reused + 1173 read in 1043 ms (1125.1 tok/s), 4 generated in 24 ms (163.8 tok/s), drafts accepted 2 of 2, 1 checkpoints
+  strata serve: conversation cache: parked 1176 tokens in 28.1 ms; parked=1 bytes=147542620 evictions=0 snapshot_bytes=147542620 reused_kv_bytes=0
+  strata serve: prompt 6159 tokens = 0 reused + 6159 read in 2073 ms (2970.6 tok/s), 16 generated in 109 ms (146.9 tok/s), drafts accepted 7 of 18, 1 checkpoints
+  strata serve: conversation cache: parked 6174 tokens in 42.7 ms; parked=2 bytes=359600056 evictions=0 snapshot_bytes=212057436 reused_kv_bytes=0
+  strata serve: prompt 6121 tokens = 0 reused + 6121 read in 1928 ms (3174.9 tok/s), 4 generated in 32 ms (123.8 tok/s), drafts accepted 1 of 3, 1 checkpoints
+  strata serve: conversation cache: parked 6124 tokens in 60.9 ms; parked=1 bytes=211391612 evictions=2 snapshot_bytes=211391612 reused_kv_bytes=0
+  strata serve: conversation cache: spilled 1176 tokens to the SSD tier (evicted from RAM, written in the background) in 111.5 ms; on SSD 1, 140 MiB
+  strata serve: conversation cache: spilled 6174 tokens to the SSD tier (evicted from RAM, written in the background) in 123.3 ms; on SSD 2, 342 MiB
+  strata serve: prompt 6541 tokens = 0 reused + 6541 read in 1998 ms (3273.1 tok/s), 4 generated in 33 ms (120.1 tok/s), drafts accepted 1 of 3, 1 checkpoints
+[b] ready 12s model=qwen4-35b-a3b-gsq-iq3s-uncensored
+[B] replay prompt wall 0.21s usage {'prompt_tokens': 6159, 'completion_tokens': 4, 'total_tokens': 6163, 'prompt_tokens_details': {'cached_tokens': 6155}, 'completion_tokens_details': {'reasoning_tokens': 4}}
+[b] --- key log lines ---
+  [strata] 2026-12-20 14:36:20 engine started: D:\Strata\engine-qwen4-0.1.73-q4lite\strata.exe --serve --pack D:\StrataModels\packs\qwen4-35b-gsq-iq3s-trunk40 --native E:\models\qwen4-35b\qwen4-35b-gsq-iq3s-trunk40.gguf --native-dense-gguf E:\models\qwen4-35b\qwen4-35b-gsq-iq3s-trunk40.gguf --ple-gguf
+  strata: gfx11 (RDNA3): 9 matrix-core prompt & MoE switches on by default (STRATA_GFX11_WMMA_DEFAULTS=0 or STRATA_GFX11_DEFAULTS=0 turns them off; NAME=0 turns one off): PA_FAST SELECT_WMMA PF_GEMM HC_UPMIX PF_F16 PF_DM16 PF_P1A PF_P1A_L2 DFLASH_WMMA
+  strata: WARNING --prefill 32000: prompt chunks of 8192 tokens or more crashed the engine on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, #1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at 6144
+  strata generate: profile D:\Strata\_tests\up0228\profile-spill-b.bin: 10240 ranked pairs, built for 10240 slots
+  strata: STRATA_HIP_WMMA: the prompt attention on matrix cores on (gfx1100)
+  strata: prompt kernels: every chunk runs 40 of 40 layers on the FP16 path.
+  strata serve: the prompt path borrows 7331 CUDA0 cache slots (9.04 GiB)
+  strata serve: conversation cache: SSD tier in D:\Strata\_tests\up0228\spilltest\fp-b71eb1411d5b31e2, up to 1024 MiB, kept across restarts: 2 conversations adopted from the last run, 342 MiB
+  strata serve: conversation cache: read 6174 tokens back from the SSD tier in 87.0 ms (this prompt starts with 6155 of them); on SSD 2, 342 MiB
+  strata serve: conversation cache: restored 6155 tokens (checkpoint) in 22.3 ms; parked=0 bytes=79674328
+  strata serve: prompt 6159 tokens = 6155 reused + 4 read in 131 ms (30.5 tok/s), 4 generated in 37 ms (108.0 tok/s), drafts accepted 1 of 4, 1 checkpoints
+--- spill dir ---
+  spilltest\fp-b71eb1411d5b31e2\.lock 0
+  spilltest\fp-b71eb1411d5b31e2\conv-1.meta 9449
+  spilltest\fp-b71eb1411d5b31e2\conv-1.session 147539868
+  spilltest\fp-b71eb1411d5b31e2\conv-2.meta 49385
+  spilltest\fp-b71eb1411d5b31e2\conv-2.session 212054684
