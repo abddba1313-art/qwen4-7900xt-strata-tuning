@@ -1561,3 +1561,12 @@ A/B（47K real_zh，6 seeds × 2 轮，300W，重加权窗口 ms）：prod 13.07
 - 配置：`config/strata-qwen4-gsq-iq3s-16k-conc8.json`（16K 上下文、`--batch 8`、`--prefill 16384`、`--vram-reserve-mib 256`、`--conversation-spill-persist`、`STRATA_BATCH_PREFILL_CHUNK=7168`）
 - 结果：单流 6175-token prompt 3113.4 tok/s prefill / 179.4 tok/s decode（现役同时刻 3062.3 / 176.0）；8 并发端到端 98.3 tok/s（20.8 s / 2048 tok），稳态批窗 7.78 rows × 23.51 ms = 330.9 tok/s，10240 专家全驻留
 - 同轮：WDDM 无溢出（Shared +1.0 MiB）；`--conversation-spill-persist` 重启复用 6155/6159 token（131 ms vs 2073 ms）
+
+---
+
+## 2026-12-20：NemoChonk-Nano-95B-A7B（GSQ-RCO IQ3_XXS）—— IQ 解码核 + 混合量化专家 + CPU 视觉（自编 strata-nemochonk 0.1.85 HIP）
+
+- 文档：`docs/2026-12-20-nemochonk-nano-95b-iq3xxs-hip.md`（块布局/公式/内核映射/验证）
+- 补丁：`patches/0021-nemochonk-iq-hip-cpu-vision.patch`（v0.2.35 原版 → 加 IQ2_XXS/IQ2_XS/IQ3_XXS 解码核、MXFP4_BLK×IQ 混合专家对、CPU 视觉、Windows UTF-8 argv）
+- 实跑（7900 XT 20GB）：加载 25~31s；dense 4.32GiB + 专家 14.06GiB VRAM（233/512 槽/层）+ host 30.9GiB；短答 tg 18~40 tok/s，长答（MTP Q8_0 原文件，d=2）52.8 tok/s，MTP 接受 91.7%（短）/33.1%（长）；CPU 视觉 280² 1.5-1.7s、840² 18.6s
+- mmproj BF16→Q8_0（1.83GB）走 CPU；MTP 无需 Q4（引擎只读 blk.40.* ≈1.8GB，1.71GB 已是 MXFP4，草稿头复用主模型 Q6_K output）
