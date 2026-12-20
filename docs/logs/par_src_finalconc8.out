@@ -1,0 +1,38 @@
+[finalconc8] ready 9s model=qwen4-35b-a3b-gsq-iq3s-uncensored
+[finalconc8] solo: wall 3.4s pt 6175 ct 256
+[finalconc8] conc0: wall 21.0s pt 6063 ct 256
+[finalconc8] conc1: wall 20.9s pt 6328 ct 256
+[finalconc8] conc2: wall 21.0s pt 6081 ct 256
+[finalconc8] conc3: wall 20.8s pt 5785 ct 256
+[finalconc8] conc4: wall 20.9s pt 5903 ct 256
+[finalconc8] conc5: wall 20.9s pt 6294 ct 256
+[finalconc8] conc6: wall 20.9s pt 6477 ct 256
+[finalconc8] conc7: wall 20.9s pt 6521 ct 256
+[finalconc8] conc total wall 21.0s, sum ct 2048, aggregate decode 97.6 tok/s | per-req decode [12.2, 12.3, 12.2, 12.3, 12.2, 12.2, 12.2, 12.3]
+[finalconc8] --- engine log ---
+   strata generate: --batch: 8 slot sessions on CUDA0 (0.25 GiB each); 14.76 GiB free
+   strata generate: --batch 8: the slot sessions take 2.03 GiB of VRAM on CUDA0 that the expert cache would otherwise hold
+   strata generate: expert cache auto: 13.08 GiB free, 256 MiB reserved (+176 MiB for the draft head, +192 MiB for what is allocated after the cache) -> 10240 slots
+   strata generate: expert cache 10240 slots, 12.22 GiB of VRAM; policy is
+   strata verify: batch windows of up to 8 sequences (layers [0, 40)), one-row windows keep their rows
+   strata serve: after the expert cache was written 696 MiB were free; 339 MiB were taken since (priced: 176 MiB of draft head and buffers + 192 MiB for the rest), 163 MiB of it for the rest
+   strata serve: prompt 1173 tokens = 0 reused + 1173 read in 885 ms (1324.7 tok/s), 4 generated in 50 ms (79.4 tok/s), drafts accepted 1 of 4, 1 checkpoints
+   strata serve: prompt 6175 tokens = 0 reused + 6175 read in 1982 ms (3115.9 tok/s), 256 generated in 1445 ms (177.2 tok/s), drafts accepted 145 of 292, 1 checkpoints
+   strata serve: prompt 5785 tokens = 0 reused + 5785 read in 1707 ms (3388.0 tok/s), 1 generated in 11 ms (94.1 tok/s), drafts accepted 0 of 0, 1 checkpoints
+   strata batch: slot 0 takes 5786 tokens (copied in 3.2 ms)
+   strata serve: prompt 5786 tokens = 5785 reused + 1 read in 0 ms (20202.0 tok/s), 1 generated in 8 ms (119.3 tok/s), drafts accepted 0 of 0, 1 checkpoints
+   strata batch: slot 1 takes 6328 tokens (copied in 0.7 ms)
+   strata serve: prompt 6328 tokens = 0 reused + 6328 read in 1794 ms (3526.6 tok/s), 1 generated in 8 ms (119.1 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata batch: slot 2 takes 6521 tokens (copied in 0.7 ms)
+   strata serve: prompt 6521 tokens = 0 reused + 6521 read in 1849 ms (3526.7 tok/s), 1 generated in 8 ms (118.4 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata batch: slot 3 takes 5903 tokens (copied in 0.6 ms)
+   strata serve: prompt 5903 tokens = 0 reused + 5903 read in 1742 ms (3389.3 tok/s), 1 generated in 8 ms (120.3 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata batch: slot 4 takes 6477 tokens (copied in 0.7 ms)
+   strata serve: prompt 6477 tokens = 0 reused + 6477 read in 1871 ms (3461.0 tok/s), 1 generated in 8 ms (119.3 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata batch: slot 5 takes 6294 tokens (copied in 0.7 ms)
+   strata serve: prompt 6294 tokens = 0 reused + 6294 read in 1836 ms (3428.4 tok/s), 1 generated in 8 ms (118.9 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata batch: slot 6 takes 6063 tokens (copied in 0.7 ms)
+   strata serve: prompt 6063 tokens = 0 reused + 6063 read in 1802 ms (3363.7 tok/s), 1 generated in 8 ms (118.5 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata batch: slot 7 takes 6081 tokens (copied in 0.7 ms)
+   strata serve: prompt 6081 tokens = 0 reused + 6081 read in 1802 ms (3374.5 tok/s), 1 generated in 8 ms (119.5 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata batch: 262 windows, avg 7.78 rows, 23.97 ms/window = run 23.87 (CUDA0 GPU-reach wait 0.00 + CPU experts 0.00) + commit 0.00 + emit 0.11 + adapt wait 0.00; per stage (ms/window): CUDA0 wait 0.00 + pool 0.00; per layer-window: CPU experts 0.00, VRAM hits 0.00, PCIe 0.00; routed entries per wind
