@@ -105,3 +105,7 @@ build:  D:\StrataSrc\build-nc-hip-tr24.bat
 - chunk 1024（配置写入 `--chunk 1024`）；eprof 周期保存（HTTP 每 60s 落盘，launcher taskkill 也不丢热专家画像）。
 - 复扫（bench 2048pp/128tg，MTP d2）：chunk512 pp 229.9/tg 27.7（164 槽）；**chunk1024 pp 267.1 / tg 27.9（160 槽）**；chunk2048 pp 292.0/tg 26.7（153 槽）；depth1 26.4、depth3 26.6、无 MTP 26.7 → d2 最优。
 - 最终 HTTP：短答 26.2（原 23.7）、中文长文 25.8（原 18.4，+40%）、代码 20.1（原 15.7，+28%）、6932-tok 冷 prompt 31.1s=222.9 tok/s（原 43.4s/159.6）、重复 50.3ms（原 84.5）、长提示解码 36.7~39.6 tok/s。prefill ×1.7（对自动 chunk 起点 ×4.7），decode +28~55%。
+
+## 11. 启动器默认设置修正（reasoning none + model id）
+
+- HTTP 默认 `reasoning_effort=low` 时，未带 reasoning_effort 的请求只流 `reasoning_content`（无 content），且单线程服务生成期间 /health 不响应 → 客户端看着像挂了。启动器配置加 `--reasoning none` + `--served-model-name nemochonk` 后，普通 SSE 请求 delta 全为 content（首字 0.64s）。
