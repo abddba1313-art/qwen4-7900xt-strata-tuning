@@ -109,3 +109,9 @@ build:  D:\StrataSrc\build-nc-hip-tr24.bat
 ## 11. 启动器默认设置修正（reasoning none + model id）
 
 - HTTP 默认 `reasoning_effort=low` 时，未带 reasoning_effort 的请求只流 `reasoning_content`（无 content），且单线程服务生成期间 /health 不响应 → 客户端看着像挂了。启动器配置加 `--reasoning none` + `--served-model-name nemochonk` 后，普通 SSE 请求 delta 全为 content（首字 0.64s）。
+
+## 12. HTTP 多线程与 AVX-512 VNNI 负结果（2026-12-20）
+
+- HTTP 服务改为每连接一线程（生成路径 std::mutex 串行），生成期间 /health 0.001s 返回。
+- 写了 VPDPBUSD（AVX-512 VNNI）版四格式内核并做微基准：Zen4 上 IQ2_XS 0.84×、IQ3_XXS 0.61×/0.53×、MXFP4 1.08× —— 比 AVX2 maddubs 路径慢，已回退删除（负结果）。
+- --cpu-threads 32 与 30 无差。剩瓶颈：40.57GB 模型 / 19.2GiB 显存 → 68.8% 专家在 host RAM，CPU 占解码 ~42%；可选 KV q4_0（+12 槽/层约 +5%）但用户定 q8_0。
