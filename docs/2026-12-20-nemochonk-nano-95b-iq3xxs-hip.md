@@ -95,3 +95,13 @@ build:  D:\StrataSrc\build-nc-hip-tr24.bat
 - HTTP 服务改动（`nc_http_server.hpp`）：启动打 `[nc-http] ready: http://host:port/v1`（启动器就绪标记）；新增 GET `/` 提示页。
 - 图形启动器（`D:\Strata\launcher.py`）加 `direct: true` 配置支持：直接起引擎自带 HTTP 服务（不走 control serve），用 `--ctx` 显示 380K；配置 `D:\Strata\strata-nemochonk-iq3xxs.json`（q8_0 KV、MTP d=2、CPU 视觉、`--gpu-ids 1`、port 8080）。
 - nemochonk `/props` 返回 `total_slots: 1`：服务本身单槽串行，天然按单请求运行。
+
+## 10. 提速：AVX2 IQ/MXFP4 CPU 专家内核 + chunk 1024（2026-12-20）
+
+- 起点（380K q8_0，MTP d2）：bench 2048pp/128tg = pp 56.8 / tg 18.0 tok/s；HTTP 6932-tok 冷 prefill 159.6 tok/s。
+- 根因 1：CPU 冷专家池 AVX2 分支只覆盖 5 种 K-quant，IQ2_XXS/IQ2_XS/IQ3_XXS/MXFP4_BLK 落标量；VRAM 只有 160-165/512 槽/层，~20-23% 专家查询走 CPU → 拖住 prefill 与 decode。
+- 根因 2：prefill chunk 自动公式 headroom = freeVRAM − (全量模型字节 + kv) → 40.57GB 模型恒为 0 → chunk 总是 256。
+- AVX2 内核（`nc_cpu_mxfp4_avx2.cpp`）：每 32 值块恢复 32 字节无符号幅值向量 G（码表 set_epi64x / pshufb）+ 符号字节掩码 M（ksigns→u64 字节掩码，or(M,1)=±1）→ `sign_epi8(aq, SGN)` → `maddubs+madd` 精确 u8×s8 点积；IQ2_XS 用 halves 分乘 db0/db1；MXFP4_BLK pshufb 16 项幅值表 + cmpgt 定符号、0.5×e8m0 比例。nc_iq_test 多 token 校验对 host 参考 <0.2%。
+- chunk 1024（配置写入 `--chunk 1024`）；eprof 周期保存（HTTP 每 60s 落盘，launcher taskkill 也不丢热专家画像）。
+- 复扫（bench 2048pp/128tg，MTP d2）：chunk512 pp 229.9/tg 27.7（164 槽）；**chunk1024 pp 267.1 / tg 27.9（160 槽）**；chunk2048 pp 292.0/tg 26.7（153 槽）；depth1 26.4、depth3 26.6、无 MTP 26.7 → d2 最优。
+- 最终 HTTP：短答 26.2（原 23.7）、中文长文 25.8（原 18.4，+40%）、代码 20.1（原 15.7，+28%）、6932-tok 冷 prompt 31.1s=222.9 tok/s（原 43.4s/159.6）、重复 50.3ms（原 84.5）、长提示解码 36.7~39.6 tok/s。prefill ×1.7（对自动 chunk 起点 ×4.7），decode +28~55%。
