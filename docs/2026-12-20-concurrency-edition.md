@@ -81,3 +81,9 @@ const int64_t C = planned ? std::max<int64_t>(1, chunk_beside / plan.chunk) * pl
 - 测试脚本：`bench/par_src.py`（源树服务端 + 环境变量）、`bench/par_test.py` 基础、`bench/wddm_check.py`、`bench/gpu_sample.ps1`、`bench/spill_test.py`。
 - 日志：`docs/logs/par_src_conc16p16k8r256.out`、`par_src_b8c16p7kr256.out`、`par_src_b8p8k.out`、`par_src_b8.out`、`wddm_check.out`、`spill_test3.out`、`conc-config-smoke2.serve.log`。
 - 回滚：配置切回 `strata-qwen4-gsq-iq3s-512k-uncensored.json`；删除 `strata-conc.exe` 不影响生产；源码恢复 `generate.cpp.bak-pre-batchchunk`。
+
+## 8. 最终 exe 复核（md5 091529e5…，NUL 字面量修正后重编）
+
+- 单流 6175-token prompt：prefill 3115.9 tok/s（1982 ms），decode 177.2 tok/s（1445 ms，drafts 145/292）。
+- 8 并发：wall 20.8–21.0 s，端到端 97.6 tok/s（2048 tok / 21.0 s），每条 12.2–12.3 tok/s；批窗 262 windows、7.78 rows、23.97 ms/window = 324.6 tok/s；expert cache 10240/10240。
+- 与修正前构建（20.8 s / 98.3 / 330.9）差异 = 运行噪声；构建仅修 `' '` 字面量写法。
