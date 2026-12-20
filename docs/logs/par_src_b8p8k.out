@@ -1,0 +1,49 @@
+[b8p8k] ready 9s model=qwen4-35b-a3b-gsq-iq3s-uncensored
+[b8p8k] solo: wall 4.2s pt 6175 ct 256
+[b8p8k] conc0: wall 23.5s pt 6063 ct 256
+[b8p8k] conc1: wall 23.7s pt 6328 ct 256
+[b8p8k] conc2: wall 23.7s pt 6081 ct 256
+[b8p8k] conc3: wall 23.7s pt 5785 ct 256
+[b8p8k] conc4: wall 23.6s pt 5903 ct 256
+[b8p8k] conc5: wall 23.6s pt 6294 ct 256
+[b8p8k] conc6: wall 23.7s pt 6477 ct 256
+[b8p8k] conc7: wall 23.8s pt 6521 ct 256
+[b8p8k] conc total wall 23.8s, sum ct 2048, aggregate decode 86.2 tok/s | per-req decode [10.9, 10.8, 10.8, 10.8, 10.8, 10.8, 10.8, 10.8]
+[b8p8k] --- engine log ---
+   strata generate: --batch: 8 slot sessions on CUDA0 (0.44 GiB each); 13.09 GiB free
+   strata generate: --batch 8: the slot sessions take 3.50 GiB of VRAM on CUDA0 that the expert cache would otherwise hold
+   strata generate: expert cache auto: 11.40 GiB free, 512 MiB reserved (+176 MiB for the draft head, +192 MiB for what is allocated after the cache) -> 8830 slots
+   strata generate: expert cache 8682 slots, 10.29 GiB of VRAM; policy is
+   strata verify: batch windows of up to 8 sequences (layers [0, 40)), one-row windows keep their rows
+   strata serve: after the expert cache was written 945 MiB were free; 339 MiB were taken since (priced: 176 MiB of draft head and buffers + 192 MiB for the rest), 163 MiB of it for the rest
+   strata serve: prompt 1173 tokens = 0 reused + 1173 read in 1068 ms (1098.6 tok/s), 4 generated in 66 ms (60.6 tok/s), drafts accepted 1 of 4, 1 checkpoints
+   strata serve: decode expert cache hit rate: 85.9% (1898 hits / 2210 lookups); 30 more read by the GPU over PCIe or from another GPU (1.3% of all 2240 routed)
+   strata serve: prompt 6175 tokens = 0 reused + 6175 read in 2046 ms (3017.5 tok/s), 256 generated in 2149 ms (119.1 tok/s), drafts accepted 130 of 224, 1 checkpoints
+   strata serve: decode expert cache hit rate: 86.1% (95172 hits / 110557 lookups); 1443 more read by the GPU over PCIe or from another GPU (1.3% of all 112000 routed)
+   strata serve: prompt 6063 tokens = 0 reused + 6063 read in 1839 ms (3296.4 tok/s), 1 generated in 15 ms (66.5 tok/s), drafts accepted 0 of 0, 1 checkpoints
+   strata serve: decode expert cache hit rate: 86.6% (272 hits / 314 lookups); 6 more read by the GPU over PCIe or from another GPU (1.9% of all 320 routed)
+   strata batch: slot 0 takes 6064 tokens (copied in 3.2 ms)
+   strata serve: prompt 6064 tokens = 6063 reused + 1 read in 0 ms (21186.4 tok/s), 1 generated in 12 ms (81.0 tok/s), drafts accepted 0 of 0, 1 checkpoints
+   strata serve: decode expert cache hit rate: 86.6% (272 hits / 314 lookups); 6 more read by the GPU over PCIe or from another GPU (1.9% of all 320 routed)
+   strata batch: slot 1 takes 6294 tokens (copied in 0.7 ms)
+   strata serve: prompt 6294 tokens = 0 reused + 6294 read in 1879 ms (3349.5 tok/s), 1 generated in 13 ms (76.3 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata serve: decode expert cache hit rate: 86.6% (272 hits / 314 lookups); 6 more read by the GPU over PCIe or from another GPU (1.9% of all 320 routed)
+   strata batch: slot 2 takes 5903 tokens (copied in 1.0 ms)
+   strata serve: prompt 5903 tokens = 0 reused + 5903 read in 1816 ms (3250.9 tok/s), 1 generated in 12 ms (80.3 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata serve: decode expert cache hit rate: 86.6% (272 hits / 314 lookups); 6 more read by the GPU over PCIe or from another GPU (1.9% of all 320 routed)
+   strata batch: slot 3 takes 6328 tokens (copied in 1.0 ms)
+   strata serve: prompt 6328 tokens = 0 reused + 6328 read in 2027 ms (3121.8 tok/s), 1 generated in 13 ms (74.7 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata serve: decode expert cache hit rate: 86.6% (272 hits / 314 lookups); 6 more read by the GPU over PCIe or from another GPU (1.9% of all 320 routed)
+   strata batch: slot 4 takes 6081 tokens (copied in 1.0 ms)
+   strata serve: prompt 6081 tokens = 0 reused + 6081 read in 2010 ms (3025.9 tok/s), 1 generated in 12 ms (81.5 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata serve: decode expert cache hit rate: 86.6% (272 hits / 314 lookups); 6 more read by the GPU over PCIe or from another GPU (1.9% of all 320 routed)
+   strata batch: slot 5 takes 6477 tokens (copied in 0.6 ms)
+   strata serve: prompt 6477 tokens = 0 reused + 6477 read in 1925 ms (3365.3 tok/s), 1 generated in 12 ms (80.4 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata serve: decode expert cache hit rate: 86.6% (272 hits / 314 lookups); 6 more read by the GPU over PCIe or from another GPU (1.9% of all 320 routed)
+   strata batch: slot 6 takes 5785 tokens (copied in 0.7 ms)
+   strata serve: prompt 5785 tokens = 0 reused + 5785 read in 1771 ms (3266.0 tok/s), 1 generated in 13 ms (78.6 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata serve: decode expert cache hit rate: 86.6% (272 hits / 314 lookups); 6 more read by the GPU over PCIe or from another GPU (1.9% of all 320 routed)
+   strata batch: slot 7 takes 6521 tokens (copied in 0.6 ms)
+   strata serve: prompt 6521 tokens = 0 reused + 6521 read in 1905 ms (3423.8 tok/s), 1 generated in 13 ms (78.4 tok/s), drafts accepted 0 of 0, 0 checkpoints
+   strata serve: decode expert cache hit rate: 86.6% (272 hits / 314 lookups); 6 more read by the GPU over PCIe or from another GPU (1.9% of all 320 routed)
+   strata batch: 262 windows, avg 7.78 rows, 32.06 ms/window = run 31.89 (CUDA0 GPU-reach wait 20.02 + CPU experts 7.10) + commit 0.02 + emit 0.11 + adapt wait 0.04; per stage (ms/window): CUDA0 wait 20.02 + pool 7.10; per layer-window: CPU experts 5.19, VRAM hits 53.64, PCIe 0.81; routed entries per w
