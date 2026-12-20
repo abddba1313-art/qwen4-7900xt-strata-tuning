@@ -1,0 +1,29 @@
+strata pid 22956 after 2.1 s
+ready 9.1 s model= qwen4-35b-a3b-gsq-iq3s-uncensored
+cpt 2.558 warm tokens 1173
+request wall 4.44 s prompt_tokens 16462 completion 64
+samples 167 span 1797748356177 1797748378490
+baseline {'n': 22, 'ded_med': 18262.0, 'ded_max': 18262.0, 'shr_med': 20791.8, 'shr_max': 20791.8}
+request  {'n': 34, 'ded_med': 18262.0, 'ded_max': 18262.0, 'shr_med': 20791.8, 'shr_max': 20792.8}
+after    {'n': 16, 'ded_med': 18262.0, 'ded_max': 18262.0, 'shr_med': 20792.8, 'shr_max': 20792.8}
+all      {'n': 167, 'ded_med': 18262.0, 'ded_max': 18262.0, 'shr_med': 20791.8, 'shr_max': 20792.8}
+--- log key lines ---
+  strata: gfx11 (RDNA3): 9 matrix-core prompt & MoE switches on by default (STRATA_GFX11_WMMA_DEFAULTS=0 or STRATA_GFX11_DEFAULTS=0 turns them off; NAME=0 turns one off): PA_FAST SELECT_WMMA PF_GEMM HC_UPMIX PF_F16 PF_DM16 PF_P1A PF_P1A_L2 DFLASH_WMMA
+  strata: WARNING --prefill 32000: prompt chunks of 8192 tokens or more crashed the engine on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, #1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at 6144
+  strata: Windows budgets 19652 of this card's 20464 MiB for this process; free VRAM is counted within that (STRATA_WDDM_BUDGET=0: off)
+  strata: STRATA_HIP_WMMA: the prompt attention on matrix cores on (gfx1100)
+  strata generate: expert cache auto: 14.19 GiB free, 512 MiB reserved (+176 MiB for the draft head, +192 MiB for what is allocated after the cache) -> 10240 slots
+  strata generate: expert cache 10240 slots, 12.22 GiB of VRAM; policy is
+  strata: prompt kernels: every chunk runs 40 of 40 layers on the FP16 path.
+  strata serve: the prompt path borrows 7331 CUDA0 cache slots (9.04 GiB)
+  strata serve: 1501 MiB of VRAM free with everything loaded
+  strata serve: after the expert cache was written 1834 MiB were free; 333 MiB were taken since (priced: 176 MiB of draft head and buffers + 192 MiB for the rest), 157 MiB of it for the rest
+  strata verify: capturing the 1-token window (1501 MiB of VRAM free)
+  strata verify: capturing the 2-token window (1493 MiB of VRAM free)
+  strata verify: capturing the 3-token window (1493 MiB of VRAM free)
+  strata verify: capturing the 4-token window (1493 MiB of VRAM free)
+  strata verify: capturing the 5-token window (1493 MiB of VRAM free)
+  strata verify: capturing the 6-token window (1488 MiB of VRAM free)
+  strata: prompt copies: a copied event every 64 streamed experts (STRATA_PREFILL_COPY_EVENT_EVERY), one wait per release event (STRATA_PREFILL_COPY_WAIT_DEDUPE)
+  strata serve: prompt 1173 tokens = 0 reused + 1173 read in 869 ms (1350.6 tok/s), 4 generated in 38 ms (106.2 tok/s), drafts accepted 1 of 4, 1 checkpoints
+  strata serve: prompt 16462 tokens = 0 reused + 16462 read in 4045 ms (4069.2 tok/s), 64 generated in 359 ms (178.4 tok/s), drafts accepted 36 of 60, 1 checkpoints
