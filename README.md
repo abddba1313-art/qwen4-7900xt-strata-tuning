@@ -1552,3 +1552,12 @@ A/B（47K real_zh，6 seeds × 2 轮，300W，重加权窗口 ms）：prod 13.07
 - **[longctx-proxy](https://github.com/abddba1313-art/longctx-proxy)** — 长上下文任务监测：先量出模型到底记得多少，压缩排第二
 - **[ImeBridge](https://github.com/abddba1313-art/ImeBridge)** — Windows 离线输入翻译桥，单 exe + GGUF，不要 Ollama
 - **[Strata-1](https://github.com/abddba1313-art/Strata-1)** — Qwen3.8-Flash-Next 一键安装（Windows / Linux），本地 OpenAI / Anthropic 端点
+
+
+## 2026-12-20：并发专版（16K / 8 槽）＋ WDDM 溢出核对 ＋ 磁盘持久化前缀 KV
+
+- 文档：`docs/2026-12-20-concurrency-edition.md`（机制/显存账/对照表/复现）
+- 补丁：`patches/0020-batch-prefill-chunk.patch`（`STRATA_BATCH_PREFILL_CHUNK`：仅 batch 槽解码时压小读取块，单流不变）
+- 配置：`config/strata-qwen4-gsq-iq3s-16k-conc8.json`（16K 上下文、`--batch 8`、`--prefill 16384`、`--vram-reserve-mib 256`、`--conversation-spill-persist`、`STRATA_BATCH_PREFILL_CHUNK=7168`）
+- 结果：单流 6175-token prompt 3113.4 tok/s prefill / 179.4 tok/s decode（现役同时刻 3062.3 / 176.0）；8 并发端到端 98.3 tok/s（20.8 s / 2048 tok），稳态批窗 7.78 rows × 23.51 ms = 330.9 tok/s，10240 专家全驻留
+- 同轮：WDDM 无溢出（Shared +1.0 MiB）；`--conversation-spill-persist` 重启复用 6155/6159 token（131 ms vs 2073 ms）
