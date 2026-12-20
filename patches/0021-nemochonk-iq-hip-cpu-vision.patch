@@ -955,10 +955,21 @@ index b94c4f8..fa979e7 100644
  enable_language(C)
  set(_ncx_zd "${_engine_root}/third_party/zstd-dec")
 diff --git "a/D:\\StrataSrc\\_diff_0235orig\\engine_src_nemochonk_nc_http_server.hpp" "b/D:\\StrataSrc\\upstream\\Strata-0.2.35\\engine\\src\\nemochonk\\nc_http_server.hpp"
-index 944ea88..4968585 100644
+index 944ea88..6e36041 100644
 --- "a/D:\\StrataSrc\\_diff_0235orig\\engine_src_nemochonk_nc_http_server.hpp"
 +++ "b/D:\\StrataSrc\\upstream\\Strata-0.2.35\\engine\\src\\nemochonk\\nc_http_server.hpp"
-@@ -699,6 +699,7 @@ inline int run_openai_http_server(NcEngine& eng,
+@@ -6,7 +6,10 @@
+ #include "nc_tekken.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
++#include <mutex>
++#include <thread>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
+@@ -699,6 +702,7 @@ inline int run_openai_http_server(NcEngine& eng,
          scfg.host.c_str(), scfg.port, model_id.c_str(), pl.num_gpus, opts.peer_device,
          (int)pl.mtp_loaded, opts.mtp_depth, opts.max_ctx, pl.total_vram_experts, pl.total_moe_experts,
          scfg.host.c_str(), scfg.port);
@@ -966,25 +977,44 @@ index 944ea88..4968585 100644
      if (!bind_loopback) {
          std::fprintf(stderr,
              "[nc-http] WARNING: binding to non-loopback host '%s' without authentication! "
-@@ -739,6 +740,14 @@ inline int run_openai_http_server(NcEngine& eng,
-         std::string req_origin;
-         if (auto oit = req.headers.find("origin"); oit != req.headers.end()) req_origin = oit->second;
-         const std::string cors_hdrs = build_cors_headers(bind_loopback, req_origin);
-+        {
-+            static auto last_eprof_save = std::chrono::steady_clock::now();
-+            const auto now_tp = std::chrono::steady_clock::now();
-+            if (now_tp - last_eprof_save > std::chrono::seconds(60)) {
-+                last_eprof_save = now_tp;
-+                eng.save_expert_profile();  // launcher stops are hard kills; keep the hot-expert profile fresh
-+            }
-+        }
+@@ -707,17 +711,9 @@ inline int run_openai_http_server(NcEngine& eng,
+     }
+     std::fflush(stderr);
  
-         if (req.method == "OPTIONS") {
-             std::string resp =
-@@ -750,6 +759,20 @@ inline int run_openai_http_server(NcEngine& eng,
-             continue;
+-    uint64_t req_counter = 0;
+-
+-    for (;;) {
+-        sockaddr_in cli_addr{};
+-#ifdef _WIN32
+-        int cli_len = sizeof(cli_addr);
+-#else
+-        socklen_t cli_len = sizeof(cli_addr);
+-#endif
+-        nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
+-        if (cli == NC_INVALID_SOCK) continue;
++    std::atomic<uint64_t> req_counter{0};
++    std::mutex gen_mu;  // engine is single-slot: serialise generations; other routes answer at once
++    auto handle_client = [&](nc_sock_t cli) {
+         int nodelay = 1;
+         ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+ #ifdef _WIN32
+@@ -733,7 +729,7 @@ inline int run_openai_http_server(NcEngine& eng,
+         HttpRequest req;
+         if (!read_http_request(cli, req)) {
+             nc_close_sock(cli);
+-            continue;
++            return;
          }
  
+         std::string req_origin;
+@@ -747,7 +743,21 @@ inline int run_openai_http_server(NcEngine& eng,
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
+             send_str(cli, resp);
+             nc_close_sock(cli);
+-            continue;
++            return;
++        }
++
 +        if (req.method == "GET" && req.path == "/") {
 +            std::string body = "<!doctype html><meta charset=\"utf-8\"><title>strata-nemochonk</title>"
 +                               "<h3>strata-nemochonk</h3><p>OpenAI-compatible base URL: <code>http://" +
@@ -996,12 +1026,180 @@ index 944ea88..4968585 100644
 +                << body.size() << "\r\n" << cors_hdrs << "Connection: close\r\n\r\n" << body;
 +            send_str(cli, oss.str());
 +            nc_close_sock(cli);
-+            continue;
-+        }
-+
++            return;
+         }
+ 
          if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
-             std::ostringstream oss;
-             oss << "{\"status\":\"ok\",\"arch\":\"nemochonk\",\"model\":\"" << json_escape(model_id)
+@@ -761,10 +771,10 @@ inline int run_openai_http_server(NcEngine& eng,
+                 << ",\"max_ctx\":" << opts.max_ctx
+                 << ",\"vram_experts\":" << pl.total_vram_experts
+                 << ",\"total_experts\":" << pl.total_moe_experts
+-                << ",\"requests_served\":" << req_counter << "}";
++                << ",\"requests_served\":" << req_counter.load() << "}";
+             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         if (req.method == "GET" && req.path == "/props") {
+@@ -774,7 +784,7 @@ inline int run_openai_http_server(NcEngine& eng,
+                 << json_escape(model_id) << "\"}";
+             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
+@@ -783,13 +793,13 @@ inline int run_openai_http_server(NcEngine& eng,
+                 << "\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"strata-nemochonk\"}]}";
+             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/chat/completions")) {
+             send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}", cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         JVal jreq;
+@@ -797,14 +807,14 @@ inline int run_openai_http_server(NcEngine& eng,
+         if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
+             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         const JVal* jmsgs = jreq.get("messages");
+         if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
+             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+         if (const JVal* jrf = jreq.get("response_format"); jrf && jrf->type != JVal::Null) {
+             const bool is_text = (jrf->type == JVal::Obj && jrf->get("type") && jrf->get("type")->as_str() == "text");
+@@ -813,7 +823,7 @@ inline int run_openai_http_server(NcEngine& eng,
+                     "{\"error\":{\"message\":\"response_format is not supported by standalone --port; use serve.server for structured outputs\",\"type\":\"invalid_request_error\"}}",
+                     cors_hdrs);
+                 nc_close_sock(cli);
+-                continue;
++                return;
+             }
+         }
+ 
+@@ -883,26 +893,27 @@ inline int run_openai_http_server(NcEngine& eng,
+             }
+         }
+ 
++        std::unique_lock<std::mutex> gen_lock(gen_mu);
+         std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
+         if ((int)prompt_ids.size() >= opts.max_ctx) {
+             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+         int room = opts.max_ctx - (int)prompt_ids.size();
+         if (max_tokens > room) max_tokens = room;
+ 
+-        ++req_counter;
++        const uint64_t req_id = ++req_counter;
+         const int64_t created_ts = std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch()).count();
+-        std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
++        std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_id);
+ 
+         std::string err;
+         const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
+         if (cache_n < 0) {
+             send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+         const int delta_n = (int)prompt_ids.size() - cache_n;
+         eng.reset_stats();
+@@ -921,14 +932,14 @@ inline int run_openai_http_server(NcEngine& eng,
+             if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
+                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                 nc_close_sock(cli);
+-                continue;
++                return;
+             }
+             eng.save_prefix_checkpoint();
+             if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
+                                         temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                 nc_close_sock(cli);
+-                continue;
++                return;
+             }
+         } else {
+             if (!image_urls.empty() && eng.has_mmproj() && cache_n == 0) {
+@@ -955,13 +966,13 @@ inline int run_openai_http_server(NcEngine& eng,
+                 if (!img_ok) {
+                     send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                     nc_close_sock(cli);
+-                    continue;
++                    return;
+                 }
+             } else if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
+                                                temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                 nc_close_sock(cli);
+-                continue;
++                return;
+             }
+         }
+         auto t_pp1 = std::chrono::steady_clock::now();
+@@ -1017,7 +1028,7 @@ inline int run_openai_http_server(NcEngine& eng,
+             }
+             OutToolCall tc;
+             const size_t idx = tool_calls_acc.size();
+-            tc.id = "call_nc_" + std::to_string(req_counter) + "_" + std::to_string(idx);
++            tc.id = "call_nc_" + std::to_string(req_id) + "_" + std::to_string(idx);
+             tc.name = std::move(cur_call_name);
+             tc.arguments = cur_call_args.empty() ? "{}" : std::move(cur_call_args);
+             cur_call_name.clear();
+@@ -1276,10 +1287,30 @@ inline int run_openai_http_server(NcEngine& eng,
+ 
+         std::fprintf(stderr,
+             "[nc-http] #%llu %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) hit=%.1f%% mtp=%.1f%% finish=%s\n",
+-            (unsigned long long)req_counter, stream ? "SSE" : "JSON",
++            (unsigned long long)req_id, stream ? "SSE" : "JSON",
+             pp_n, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
+         std::fflush(stderr);
+         nc_close_sock(cli);
++    };
++
++    for (;;) {
++        sockaddr_in cli_addr{};
++#ifdef _WIN32
++        int cli_len = sizeof(cli_addr);
++#else
++        socklen_t cli_len = sizeof(cli_addr);
++#endif
++        nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
++        if (cli == NC_INVALID_SOCK) continue;
++        {
++            static auto last_eprof_save = std::chrono::steady_clock::now();
++            const auto now_tp = std::chrono::steady_clock::now();
++            if (now_tp - last_eprof_save > std::chrono::seconds(60)) {
++                std::unique_lock<std::mutex> lk(gen_mu, std::try_to_lock);
++                if (lk.owns_lock()) { last_eprof_save = now_tp; eng.save_expert_profile(); }
++            }
++        }
++        std::thread([&, cli]() { handle_client(cli); }).detach();
+     }
+ 
+     nc_close_sock(srv);
 diff --git "a/D:\\StrataSrc\\_diff_0235orig\\engine_src_nemochonk_nc_cpu_mxfp4_avx2.cpp" "b/D:\\StrataSrc\\upstream\\Strata-0.2.35\\engine\\src\\nemochonk\\nc_cpu_mxfp4_avx2.cpp"
 index c29b430..a99f5ec 100644
 --- "a/D:\\StrataSrc\\_diff_0235orig\\engine_src_nemochonk_nc_cpu_mxfp4_avx2.cpp"
@@ -1533,10 +1731,10 @@ index 0000000..7aba13f
 +}  // namespace iqdev
 diff --git "a/D:\\StrataSrc\\upstream\\Strata-0.2.35\\engine\\src\\nemochonk\\nc_iq_test.cpp" "b/D:\\StrataSrc\\upstream\\Strata-0.2.35\\engine\\src\\nemochonk\\nc_iq_test.cpp"
 new file mode 100644
-index 0000000..6f8c4f7
+index 0000000..2a5869c
 --- /dev/null
 +++ "b/D:\\StrataSrc\\upstream\\Strata-0.2.35\\engine\\src\\nemochonk\\nc_iq_test.cpp"
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,306 @@
 +// nc_iq_test.cpp - numeric check of the IQ2_XXS / IQ2_XS / IQ3_XXS / MXFP4_BLK raw kernels against the host float
 +// dequant (nc_dq::dequant_row_f32) on real rows of the NemoChonk GSQ-RCO GGUF.
 +// Build: target nc_iq_test in engine/src/nemochonk/hip/CMakeLists.txt.  Run: nc_iq_test <model.gguf>
@@ -1544,6 +1742,7 @@ index 0000000..6f8c4f7
 +#include "nc_kernels.cuh"
 +#include "nc_cpu_mxfp4.hpp"
 +
++#include <chrono>
 +#include <cmath>
 +#include <cstdio>
 +#include <cstring>
@@ -1552,6 +1751,7 @@ index 0000000..6f8c4f7
 +#include <vector>
 +
 +using namespace strata::nemochonk;
++
 +
 +static void quant_q8_1_ref(const float* a, int K, float* aq) {
 +    for (int b = 0; b < K / 32; ++b) {
